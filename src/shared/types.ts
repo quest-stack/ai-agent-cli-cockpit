@@ -55,6 +55,7 @@ export interface PersistedSession {
   id: string;
   projectName: string;
   shouldRestore: boolean;
+  stopBackgroundProcessesOnExit?: boolean;
   title: string;
 }
 
@@ -188,6 +189,7 @@ export interface SpawnSessionRequest {
   id: string;
   projectName: string;
   rows: number;
+  stopBackgroundProcessesOnExit?: boolean;
   title: string;
 }
 

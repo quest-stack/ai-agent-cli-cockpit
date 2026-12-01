@@ -64,7 +64,7 @@ const tab: TabState = {
   title: "Work",
 };
 
-test("closing a tab kills every running session before removing it", async () => {
+test("closing a tab cleans up its exited sessions before removing it", async () => {
   const sessions = [
     createSession("session-busy", "busy"),
     createSession("session-idle", "idle"),
@@ -84,11 +84,11 @@ test("closing a tab kills every running session before removing it", async () =>
     onClose: () => {
       closed = true;
     },
-    sessions,
     tab,
   });
 
-  assert.deepEqual(started, ["session-busy", "session-idle"]);
+  assert.deepEqual(getRunningSessionIdsInTab(tab, sessions), ["session-busy", "session-idle"]);
+  assert.deepEqual(started, ["session-busy", "session-idle", "session-exited"]);
   assert.equal(closed, false);
 
   resolvers.get("session-busy")?.();
@@ -96,16 +96,21 @@ test("closing a tab kills every running session before removing it", async () =>
   assert.equal(closed, false);
 
   resolvers.get("session-idle")?.();
+  await Promise.resolve();
+  assert.equal(closed, false);
+
+  resolvers.get("session-exited")?.();
   await closing;
   assert.equal(closed, true);
 });
 
-test("a tab without a running session closes without a kill", async () => {
-  const sessions = [createSession("session-exited", "exited")];
+test("an empty tab closes without a kill", async () => {
+  const emptyTab: TabState = {
+    ...tab,
+    root: { id: "pane-empty", sessionId: null, type: "pane" },
+  };
   const killed: string[] = [];
   let closed = false;
-
-  assert.deepEqual(getRunningSessionIdsInTab(tab, sessions), []);
 
   await closeTabAfterTerminatingSessions({
     killSession: async (sessionId) => {
@@ -114,8 +119,7 @@ test("a tab without a running session closes without a kill", async () => {
     onClose: () => {
       closed = true;
     },
-    sessions,
-    tab,
+    tab: emptyTab,
   });
 
   assert.deepEqual(killed, []);

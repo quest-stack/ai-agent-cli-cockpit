@@ -35,6 +35,7 @@ export interface LaunchInput {
   command: string;
   cwd: string;
   projectName: string;
+  stopBackgroundProcessesOnExit?: boolean;
   title: string;
 }
 
@@ -78,7 +79,9 @@ export function Launcher({
   const cwdEditedByUser = useRef(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [sessionName, setSessionName] = useState("");
+  const [stopBackgroundProcessesOnExit, setStopBackgroundProcessesOnExit] = useState(false);
   const [starting, setStarting] = useState(false);
+  const canManageBackgroundProcesses = cockpitApi.platform === "win32" && command === "powershell";
 
   useEffect(() => {
     if (cwd || cwdEditedByUser.current) {
@@ -134,6 +137,7 @@ export function Launcher({
           command: createCliLaunchCommand(command, launchMode),
           cwd: selectedCwd,
           projectName: exactProject?.name ?? getProjectNameFromPath(selectedCwd),
+          stopBackgroundProcessesOnExit: canManageBackgroundProcesses && stopBackgroundProcessesOnExit ? true : undefined,
           title: sessionName.trim(),
         },
       );
@@ -334,6 +338,17 @@ export function Launcher({
             />
           </label>
         </div>
+
+        {canManageBackgroundProcesses && (
+          <label className="launcher-background-processes" title={t("この設定で起動したPowerShellはプロファイルを読み込みません。")}>
+            <input
+              checked={stopBackgroundProcessesOnExit}
+              onChange={(event) => setStopBackgroundProcessesOnExit(event.target.checked)}
+              type="checkbox"
+            />
+            <span>{t("セッション終了時に、ここから起動したアプリや処理も終了する")}</span>
+          </label>
+        )}
 
         {(error || browseError) && (
           <p className="launcher-error" role="alert">

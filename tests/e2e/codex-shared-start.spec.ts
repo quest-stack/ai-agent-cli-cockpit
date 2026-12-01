@@ -76,6 +76,7 @@ async function verifySharedStart(testInfo: TestInfo, repeatPrompt = false, mode:
   await writeFile(join(bin, "codex.cmd"),
     '@echo off\r\nnode "%COCKPIT_TEST_RECORDER%" %*\r\nexit /b 0\r\n', "utf8");
   const entry = join(root, "hidden-entry.cjs");
+  const packagedExecutable = process.env.COCKPIT_PACKAGED_EXECUTABLE;
   await writeFile(entry, `
     const { app, net } = require('electron');
     app.on('browser-window-created', (_event, win) => {
@@ -83,14 +84,12 @@ async function verifySharedStart(testInfo: TestInfo, repeatPrompt = false, mode:
       win.showInactive = () => {};
     });
     net.fetch = async () => new Response('{}', { status: 200 });
-    require(${JSON.stringify(resolve("dist/electron/main.js"))});
+    ${packagedExecutable ? "" : `require(${JSON.stringify(resolve("dist/electron/main.js"))});`}
   `, "utf8");
 
   const app = await electron.launch({
-    args: process.env.COCKPIT_PACKAGED_EXECUTABLE ? ["-r", entry] : [entry],
-    ...(process.env.COCKPIT_PACKAGED_EXECUTABLE
-      ? { executablePath: process.env.COCKPIT_PACKAGED_EXECUTABLE }
-      : {}),
+    args: packagedExecutable ? ["-r", entry] : [entry],
+    ...(packagedExecutable ? { executablePath: packagedExecutable } : {}),
     cwd: process.cwd(),
     env: {
       ...process.env,
