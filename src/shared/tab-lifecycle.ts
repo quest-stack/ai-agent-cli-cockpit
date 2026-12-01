@@ -6,6 +6,14 @@ function isRunningSession(session: SessionState): boolean {
   return session.status !== "exited" && session.status !== "error";
 }
 
+export function getSessionIdsInTab(tab: TabState): string[] {
+  return [...new Set(
+    collectPanes(tab.root)
+      .map((pane) => pane.sessionId)
+      .filter((sessionId): sessionId is string => sessionId !== null),
+  )];
+}
+
 export function getRunningSessionIdsInTab(
   tab: TabState,
   sessions: readonly SessionState[],
@@ -13,13 +21,7 @@ export function getRunningSessionIdsInTab(
   const sessionsById = new Map(
     sessions.map((session) => [session.id, session]),
   );
-  const sessionIds = new Set(
-    collectPanes(tab.root)
-      .map((pane) => pane.sessionId)
-      .filter((sessionId): sessionId is string => sessionId !== null),
-  );
-
-  return [...sessionIds].filter((sessionId) => {
+  return getSessionIdsInTab(tab).filter((sessionId) => {
     const session = sessionsById.get(sessionId);
     return session !== undefined && isRunningSession(session);
   });
@@ -28,17 +30,15 @@ export function getRunningSessionIdsInTab(
 interface CloseTabAfterTerminatingSessionsOptions {
   killSession: (sessionId: string) => Promise<void>;
   onClose: (terminatedSessionIds: string[]) => void;
-  sessions: readonly SessionState[];
   tab: TabState;
 }
 
 export async function closeTabAfterTerminatingSessions({
   killSession,
   onClose,
-  sessions,
   tab,
 }: CloseTabAfterTerminatingSessionsOptions): Promise<void> {
-  const sessionIds = getRunningSessionIdsInTab(tab, sessions);
+  const sessionIds = getSessionIdsInTab(tab);
   await Promise.all(sessionIds.map((sessionId) => killSession(sessionId)));
   onClose(sessionIds);
 }

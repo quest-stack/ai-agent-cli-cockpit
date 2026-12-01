@@ -75,6 +75,7 @@ export const persistedSessionSchema = z.object({
   id: safeIdSchema,
   projectName: z.string().min(1).max(160),
   shouldRestore: z.boolean(),
+  stopBackgroundProcessesOnExit: z.boolean().optional(),
   title: z.string().min(1).max(160),
 });
 
@@ -211,6 +212,7 @@ export const spawnSessionRequestSchema = z.object({
   id: safeIdSchema,
   projectName: z.string().min(1).max(160),
   rows: z.number().int().min(1).max(1_000),
+  stopBackgroundProcessesOnExit: z.boolean().optional(),
   title: z.string().min(1).max(160),
 });
 

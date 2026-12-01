@@ -35,6 +35,7 @@ import { closeSessionAfterHiding } from "../shared/session-lifecycle";
 import {
   closeTabAfterTerminatingSessions,
   getRunningSessionIdsInTab,
+  getSessionIdsInTab,
 } from "../shared/tab-lifecycle";
 import {
   MAX_SIDEBAR_WIDTH,
@@ -70,8 +71,28 @@ import type {
   UpdateNotice,
 } from "../shared/types";
 
+interface PaneCloseTarget {
+  tabId: string;
+  paneId: string;
+}
+
+interface SessionCloseTarget {
+  session: SessionState;
+  pane?: PaneCloseTarget;
+}
+
 function createId(prefix: "pane" | "session" | "split" | "tab"): string {
   return `${prefix}-${window.crypto.randomUUID()}`;
+}
+
+function removePaneFromTab(tab: TabState, paneId: string): TabState {
+  const root = removePane(tab.root, paneId);
+  if (!root) return tab;
+  return {
+    ...tab,
+    activePaneId: tab.activePaneId === paneId ? (collectPanes(root)[0]?.id ?? tab.activePaneId) : tab.activePaneId,
+    root,
+  };
 }
 
 const DISMISSED_UPDATE_VERSION_STORAGE_KEY =
@@ -92,6 +113,7 @@ function toPersistedSession(session: SessionState): PersistedSession {
     projectName: session.projectName,
     shouldRestore:
       session.status !== "exited" && session.status !== "error",
+    ...(session.stopBackgroundProcessesOnExit ? { stopBackgroundProcessesOnExit: true } : {}),
     title: session.title,
   };
 }
@@ -116,9 +138,10 @@ export function App() {
   const [remoteLaunchInbox, setRemoteLaunchInbox] = useState<string>();
   const [availableUpdate, setAvailableUpdate] = useState<UpdateNotice>();
   const [confirmingSession, setConfirmingSession] =
-    useState<SessionState | null>(null);
+    useState<SessionCloseTarget | null>(null);
   const [confirmingTab, setConfirmingTab] = useState<{
     runningSessionCount: number;
+    stopsBackgroundProcesses: boolean;
     tabId: string;
   } | null>(null);
   const [closingSessionIds, setClosingSessionIds] = useState(
@@ -528,7 +551,6 @@ export function App() {
           removeTab(tabId);
           void cockpitApi.preview?.request({ action: "clear", tabId }).catch(() => undefined);
         },
-        sessions: sessionsRef.current,
         tab,
       });
     } catch (error: unknown) {
@@ -543,13 +565,17 @@ export function App() {
       return;
     }
 
-    const runningSessionCount = getRunningSessionIdsInTab(
+    const runningSessionIds = getRunningSessionIdsInTab(
       tab,
       sessionsRef.current,
-    ).length;
-    if (runningSessionCount > 0) {
+    );
+    const canHaveDetachedProcesses = cockpitApi.platform === "win32" && getSessionIdsInTab(tab).length > 0;
+    if (runningSessionIds.length > 0 || canHaveDetachedProcesses) {
       setConfirmingTab({
-        runningSessionCount,
+        runningSessionCount: runningSessionIds.length,
+        stopsBackgroundProcesses: sessionsRef.current.some((session) =>
+          session.stopBackgroundProcessesOnExit && runningSessionIds.includes(session.id),
+        ),
         tabId,
       });
       return;
@@ -623,6 +649,7 @@ export function App() {
       id: createId("session"),
       projectName: input.projectName,
       rows: 30,
+      stopBackgroundProcessesOnExit: input.stopBackgroundProcessesOnExit,
       title,
     };
 
@@ -807,6 +834,7 @@ export function App() {
         projectName: session.projectName,
         rows: 30,
         restoreConversation: true,
+        stopBackgroundProcessesOnExit: session.stopBackgroundProcessesOnExit,
         title: session.title,
       });
       setSessions((current) => upsertSessions(current, [result.session]));
@@ -822,7 +850,7 @@ export function App() {
     );
   };
 
-  const killSession = async (session: SessionState): Promise<void> => {
+  const killSession = async ({ session, pane }: SessionCloseTarget): Promise<void> => {
     setConfirmingSession(null);
     try {
       await closeSessionAfterHiding({
@@ -839,7 +867,7 @@ export function App() {
             return next;
           });
         },
-        onRemove: removeSession,
+        onRemove: (sessionId) => removeSession(sessionId, pane),
         sessionId: session.id,
       });
     } catch (error: unknown) {
@@ -847,15 +875,34 @@ export function App() {
     }
   };
 
-  const requestCloseSession = (session: SessionState): void => {
+  const requestCloseSession = (session: SessionState, pane?: PaneCloseTarget): void => {
     if (session.status === "exited" || session.status === "error") {
-      removeSession(session.id);
+      if (pane && cockpitApi.platform === "win32") {
+        setConfirmingSession({ session, pane });
+      } else {
+        void killSession({ session, pane });
+      }
       return;
     }
-    setConfirmingSession(session);
+    setConfirmingSession({ session, pane });
   };
 
-  const removeSession = (sessionId: string): void => {
+  const requestClosePane = (tabId: string, paneId: string): void => {
+    const tab = workspaceRef.current?.tabs.find((item) => item.id === tabId);
+    const pane = tab && findPane(tab.root, paneId);
+    if (!pane) return;
+    if (pane.sessionId) {
+      const session = sessionsRef.current.find((item) => item.id === pane.sessionId);
+      if (session) requestCloseSession(session, { tabId, paneId });
+      return;
+    }
+    setZoomedTabId((current) => current === tabId ? null : current);
+    updateTab(tabId, (current) =>
+      findPane(current.root, paneId)?.sessionId === null ? removePaneFromTab(current, paneId) : current,
+    );
+  };
+
+  const removeSession = (sessionId: string, closingPane?: PaneCloseTarget): void => {
     const sessionTab = workspaceRef.current?.tabs.find(
       (tab) => findPaneBySession(tab.root, sessionId),
     );
@@ -879,17 +926,19 @@ export function App() {
           .map((tab) => tab.id),
       );
 
-      // ペインの構造はそのまま残す。分割して使っている最中に片方を閉じても
-      // 配置が勝手に変わらないようにするため（空いたペインには、そのまま
-      // 次のセッションを入れられる）。
-      const cleared = current.tabs.map((tab) => ({
-        ...tab,
-        root: replaceSessionEverywhere(tab.root, sessionId),
-      }));
+      // セッションだけの終了では配置を保ち、ペインの「×」では対象だけ外す。
+      const cleared = current.tabs.map((tab) => {
+        const next = { ...tab, root: replaceSessionEverywhere(tab.root, sessionId) };
+        if (closingPane?.tabId === tab.id && findPane(tab.root, closingPane.paneId)?.sessionId === sessionId) {
+          return removePaneFromTab(next, closingPane.paneId);
+        }
+        return next;
+      });
 
       // ただし、中身が 1 つも無くなったタブは閉じる。残しておくと
       // 「New Session」の空タブが溜まり、タブ帯を埋めてしまう。
       const isEmpty = (tab: TabState): boolean =>
+        tab.id !== closingPane?.tabId &&
         affectedTabIds.has(tab.id) &&
         collectPanes(tab.root).every((pane) => pane.sessionId === null);
       const remaining = cleared.filter((tab) => !isEmpty(tab));
@@ -1633,22 +1682,7 @@ export function App() {
                       activePaneId: paneId,
                     }))
                   }
-                  onClosePane={(paneId) => {
-                    setZoomedTabId((current) => current === tab.id ? null : current);
-                    updateTab(tab.id, (currentTab) => {
-                      const root = removePane(currentTab.root, paneId);
-                      if (!root) {
-                        return currentTab;
-                      }
-                      return {
-                        ...currentTab,
-                        activePaneId:
-                          collectPanes(root)[0]?.id ??
-                          currentTab.activePaneId,
-                        root,
-                      };
-                    });
-                  }}
+                  onClosePane={(paneId) => requestClosePane(tab.id, paneId)}
                   onRescan={rescan}
                   onResizeSplit={(splitId, ratio) =>
                     updateTab(tab.id, (currentTab) => ({
@@ -1718,7 +1752,9 @@ export function App() {
       )}
       {confirmingSession && (
         <ConfirmDialog
-          description={t("{value0} · {value1}\n実行中の処理は中断されます。", { value0: confirmingSession.title, value1: confirmingSession.projectName })}
+          description={t("{value0} · {value1}\n実行中の処理は中断されます。", {
+            value0: confirmingSession.session.title, value1: confirmingSession.session.projectName,
+          }) + (confirmingSession.session.stopBackgroundProcessesOnExit ? "\n" + t("設定したセッションから起動したアプリや処理も終了します。") : "")}
           onCancel={() => setConfirmingSession(null)}
           onConfirm={() => void killSession(confirmingSession)}
           title={t("このセッションを終了しますか？")}
@@ -1726,7 +1762,10 @@ export function App() {
       )}
       {confirmingTab && (
         <ConfirmDialog
-          description={t("このタブには起動中のCLIが {value0} 個あります。すべて終了して閉じますか？", { value0: confirmingTab.runningSessionCount })}
+          description={(confirmingTab.runningSessionCount > 0
+            ? t("このタブには起動中のCLIが {value0} 個あります。すべて終了して閉じますか？", { value0: confirmingTab.runningSessionCount })
+            : t("このタブを閉じますか？ このタブから起動したローカルの処理が残っていれば終了します。"))
+            + (confirmingTab.stopsBackgroundProcesses ? "\n" + t("設定したセッションから起動したアプリや処理も終了します。") : "")}
           onCancel={() => setConfirmingTab(null)}
           onConfirm={() => void closeTab(confirmingTab.tabId)}
           title={t("タブ内のCLIを終了")}

@@ -26,7 +26,7 @@ test("PTY が同期描画の終了を最後のカーソル移動より先に送�
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   try {
-    manager.spawn({
+    await manager.spawn({
       id: sessionId,
       cols: 120,
       rows: 35,
@@ -45,6 +45,10 @@ test("PTY が同期描画の終了を最後のカーソル移動より先に送�
     expect(finalCursor).toBeGreaterThanOrEqual(0);
     expect(end, "完了の合図まで全描画を保留できる順序が必要").toBeGreaterThan(finalCursor);
   } finally {
-    manager.kill(sessionId);
+    try {
+      await manager.kill(sessionId);
+    } finally {
+      await manager.killAll();
+    }
   }
 });

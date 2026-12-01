@@ -14,6 +14,7 @@ import { CliActivityBridge } from "./cli-activity-bridge";
 import { CodexConversationProxy } from "./codex-conversation-proxy";
 import { StatusDetector } from "./status-detector";
 import { getShellLaunch } from "./shell-launch";
+import { windowsManagedShellArgs, WindowsSessionJobs } from "./windows-session-job";
 import { getCliKind, getRestoredCliCommand } from "../shared/cli-launch";
 import { providerConversationIdSchema } from "../shared/provider-conversation";
 
@@ -149,24 +150,52 @@ function getPtyEnvironment(): Record<string, string> {
 
 export class PtyManager {
   private readonly processes = new Map<string, ManagedPty>();
+  private readonly windowsJobs = new Map<string, string>();
+  private readonly startingSessions = new Set<string>();
+  private readonly stoppingSessions = new Map<string, Promise<void>>();
+  private jobOwner?: WindowsSessionJobs;
+  private quitting = false;
 
   constructor(
     private readonly events: PtyManagerEvents,
     private readonly activityDirectory?: string,
   ) {}
 
-  spawn(request: SpawnSessionRequest): SessionState {
-    if (this.processes.has(request.id)) {
+  async spawn(request: SpawnSessionRequest): Promise<SessionState> {
+    if (this.quitting) throw new Error("The terminal manager is closing.");
+    if (this.processes.has(request.id) || this.startingSessions.has(request.id) || this.stoppingSessions.has(request.id)) {
       throw new Error(`Session ${request.id} is already running.`);
     }
+    this.startingSessions.add(request.id);
+    try {
+      return await this.startSession(request);
+    } finally {
+      this.startingSessions.delete(request.id);
+    }
+  }
 
+  private async startSession(request: SpawnSessionRequest): Promise<SessionState> {
     if (!existsSync(request.cwd) || !statSync(request.cwd).isDirectory()) {
       throw new Error(`Working directory does not exist: ${request.cwd}`);
     }
 
     const shell = getShellLaunch();
     const cli = getCliKind(request.command);
+    if (request.stopBackgroundProcessesOnExit && (process.platform !== "win32" || cli !== "powershell")) {
+      throw new Error("Background-process cleanup is available only for Windows PowerShell sessions.");
+    }
     const sharedCodex = cli === "codex" && isCodexRemoteControlEnabled();
+    // The shared daemon can start from this shell and serve other clients.
+    let jobName: string | undefined;
+    let shellArgs = shell.args;
+    if (request.stopBackgroundProcessesOnExit) {
+      shellArgs = windowsManagedShellArgs();
+    } else if (process.platform === "win32" && !sharedCodex) {
+      this.jobOwner ??= new WindowsSessionJobs(shell.file);
+      jobName = this.windowsJobs.get(request.id) ?? await this.jobOwner.create();
+      shellArgs = windowsManagedShellArgs(jobName);
+    }
+    if (this.quitting) throw new Error("The terminal manager is closing.");
     const launchCommand = request.restoreConversation ? getRestoredCliCommand(request.command, request.conversation) : request.command;
     const environment = { ...getPtyEnvironment(), PATH: shell.path };
     const codexProxy = sharedCodex ? new CodexConversationProxy(
@@ -175,7 +204,7 @@ export class PtyManager {
     let terminalProcess: pty.IPty;
     try { terminalProcess = pty.spawn(
       shell.file,
-      shell.args,
+      shellArgs,
       {
         cols: request.cols,
         cwd: request.cwd,
@@ -190,7 +219,14 @@ export class PtyManager {
         // 転送することがあり、同期描画が崩れる。同梱版は出力順序を保つ。
         ...(process.platform === "win32" ? { useConptyDll: true } : {}),
       },
-    ); } catch (error: unknown) { codexProxy?.dispose(); throw error; }
+    ); } catch (error: unknown) {
+      codexProxy?.dispose();
+      if (jobName && !this.windowsJobs.has(request.id)) {
+        void this.jobOwner?.stop(jobName).catch(() => undefined);
+      }
+      throw error;
+    }
+    if (jobName) this.windowsJobs.set(request.id, jobName);
     this.events.onDiagnostic(
       DIAGNOSTIC_CATEGORIES.ptySpawn,
       JSON.stringify({
@@ -592,12 +628,7 @@ export class PtyManager {
     target.pendingBootstrap = undefined;
   }
 
-  kill(sessionId: string): void {
-    const target = this.processes.get(sessionId);
-    if (!target) {
-      return;
-    }
-
+  private stopTerminal(target: ManagedPty): void {
     target.activity?.poll();
     target.activity?.dispose();
     target.codexProxy?.dispose();
@@ -606,9 +637,49 @@ export class PtyManager {
     target.process.kill();
   }
 
-  killAll(): void {
-    for (const sessionId of [...this.processes.keys()]) {
-      this.kill(sessionId);
+  kill(sessionId: string): Promise<void> {
+    if (this.startingSessions.has(sessionId)) {
+      return Promise.reject(new Error("The terminal is still starting."));
     }
+    const stopping = this.stoppingSessions.get(sessionId);
+    if (stopping) return stopping;
+    const closure = this.closeSession(sessionId).finally(() => this.stoppingSessions.delete(sessionId));
+    this.stoppingSessions.set(sessionId, closure);
+    return closure;
+  }
+
+  private async closeSession(sessionId: string): Promise<void> {
+    const target = this.processes.get(sessionId);
+    const jobName = this.windowsJobs.get(sessionId);
+    if (target && jobName) {
+      // Wait for shell exit so the shell cannot attach after termination.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let exitListener: { dispose(): void } | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("Timed out waiting for the terminal to exit.")), 10_000);
+          exitListener = target.process.onExit(() => resolve());
+          this.stopTerminal(target);
+        });
+      } finally {
+        clearTimeout(timer);
+        exitListener?.dispose();
+      }
+    } else if (target) {
+      this.stopTerminal(target);
+    }
+    if (jobName && this.jobOwner) {
+      await this.jobOwner.stop(jobName);
+      this.windowsJobs.delete(sessionId);
+    }
+  }
+
+  async killAll(): Promise<void> {
+    this.quitting = true;
+    for (const [id, target] of this.processes) {
+      if (!this.stoppingSessions.has(id)) this.stopTerminal(target);
+    }
+    await Promise.allSettled(this.stoppingSessions.values());
+    this.jobOwner?.dispose();
   }
 }

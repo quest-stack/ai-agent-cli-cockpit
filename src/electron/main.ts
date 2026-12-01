@@ -405,14 +405,14 @@ function registerIpcHandlers(): void {
     remoteLaunchWatcher.setEnabled(parsed.data.settings.remoteLaunchEnabled);
   });
 
-  ipcMain.handle(IPC_CHANNELS.ptySpawn, (event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.ptySpawn, async (event, payload: unknown) => {
     assertTrustedSender(event);
     const parsed = spawnSessionRequestSchema.safeParse(payload);
     if (!parsed.success) {
       throw new Error(`Invalid spawn request: ${parsed.error.message}`);
     }
     return {
-      session: ptyManager.spawn(parsed.data),
+      session: await ptyManager.spawn(parsed.data),
     };
   });
 
@@ -422,7 +422,7 @@ function registerIpcHandlers(): void {
     if (!parsed.success) {
       throw new Error("Invalid session id.");
     }
-    ptyManager.kill(parsed.data);
+    return ptyManager.kill(parsed.data);
   });
 
   ipcMain.handle(IPC_CHANNELS.notification, (event, payload: unknown) => {
@@ -664,9 +664,8 @@ app.on("before-quit", (event) => {
     clearTimeout(updateCheckTimer);
     updateCheckTimer = undefined;
   }
-  ptyManager?.killAll();
   previewManager?.dispose();
-  void Promise.resolve(sessionStore?.flush()).finally(() => {
+  void Promise.allSettled([ptyManager?.killAll(), sessionStore?.flush()]).then(() => {
     quitFlushed = true;
     app.quit();
   });

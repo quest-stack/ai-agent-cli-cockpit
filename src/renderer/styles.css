@@ -1737,6 +1737,14 @@ select:focus-visible,
   min-width: 0;
 }
 
+.launcher-background-processes {
+  align-items: flex-start;
+  display: flex;
+  font-size: 12px;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .launcher-error {
   background: #ef444412;
   border: 1px solid #ef444444;
