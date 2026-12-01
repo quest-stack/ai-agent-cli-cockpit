@@ -1,24 +1,25 @@
+# Proposal: never enable or dispatch without the user's explicit exception to
+# AGENTS.md's Actions shutdown. No Actions cache or artifact storage is used.
 name: macOS trial
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-trial-${{ github.ref }}
-  cancel-in-progress: true
+  group: cockpit-0217-macos-native
+  cancel-in-progress: false
 
 jobs:
   build:
+    if: github.repository == 'quest-stack/ai-agent-cli-cockpit' && !github.event.repository.private
     name: Mac trial ${{ matrix.architecture }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 65
+    permissions:
+      contents: write # Job-scoped. Only private upload/proof steps explicitly export GH_TOKEN.
     strategy:
       fail-fast: false
       matrix:
@@ -27,69 +28,223 @@ jobs:
             runner: macos-15
           - architecture: x64
             runner: macos-15-intel
+    defaults:
+      run:
+        shell: bash
     env:
+      TARGET_ARCH: ${{ matrix.architecture }}
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
     steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out the exact reviewed application source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 448ab724103aa768d688bf4361cc0bef2d6314e5
           persist-credentials: false
-      - name: Set up native Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - name: Set up matching Node.js without Actions cache storage
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version: '22'
+          node-version: '22.23.4'
           architecture: ${{ matrix.architecture }}
           package-manager-cache: false
+      - name: Verify source, OS and native architecture
+        run: |
+          test "$(git rev-parse HEAD)" = 448ab724103aa768d688bf4361cc0bef2d6314e5
+          node -e 'if(process.platform!=="darwin"||process.arch!==process.env.TARGET_ARCH)process.exit(1);console.log(JSON.stringify({node:process.version,platform:process.platform,arch:process.arch}));'
+          if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+            echo 'A translated process cannot stand in for the native architecture check.'
+            exit 1
+          fi
       - name: Install locked dependencies and Electron
         run: |
           npm ci --no-audit --no-fund
           node node_modules/electron/install.js
-      - name: Check types, lint and unit tests
+      - name: Check types, lint, unit tests and runtime dependencies
         run: |
           npm run typecheck
           npm run lint
           npm run test:unit
-      - name: Rebuild native terminal for Electron and build application
+          npm audit --omit=dev
+      - name: Build the matching native terminal and renderer
         run: |
           npm run rebuild:native
           npm run build
-      - name: Prepare media fixture tooling
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      - name: Prepare existing media fixtures
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            brew install ffmpeg
-          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then brew install ffmpeg; fi
           ffmpeg -version
-      - name: Verify Mac shell, clipboard, panes and native preview comparison
-        run: npx --no-install playwright test tests/e2e/macos-trial.spec.ts tests/e2e/circled-numbers.spec.ts tests/e2e/preview-native.spec.ts
-      - name: Build ad-hoc-signed trial packages
-        run: node scripts/build-macos-trial.mjs ${{ matrix.architecture }}
-      - name: Verify the packaged application
-        shell: bash
+      - name: Verify focused source Mac regressions
+        run: |
+          npx --no-install playwright test tests/e2e/macos-trial.spec.ts tests/e2e/circled-numbers.spec.ts tests/e2e/preview-native.spec.ts tests/e2e/preview-site.spec.ts tests/e2e/preview-lifecycle.spec.ts --grep 'circled headings|Mac Codex launcher|full-page capture copies|a real shell file delivery' --output test-results-source
+          npx --no-install playwright test tests/e2e/circled-input.spec.ts --output test-results-source-ime
+      - name: Build ad-hoc signed trial packages
+        run: node scripts/build-macos-trial.mjs "$TARGET_ARCH"
+      - name: Verify ZIP and read-only DMG match the tested signed app
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const cp = require('node:child_process');
+          const crypto = require('node:crypto');
+          const source = '448ab724103aa768d688bf4361cc0bef2d6314e5';
+          const arch = process.env.TARGET_ARCH;
+          if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch) || process.arch !== arch ||
+              cp.execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== source) throw Error('Native archive identity mismatch');
+          const directory = path.resolve('release', 'mac-trial', arch);
+          const original = path.join(directory, arch === 'arm64' ? 'mac-arm64' : 'mac', 'CLI Cockpit.app');
+          const temporary = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'cockpit-archive-' + arch + '-'));
+          const extracted = path.join(temporary, 'zip'), mount = path.join(temporary, 'dmg');
+          fs.mkdirSync(extracted); fs.mkdirSync(mount);
+          const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+          function inventory(bundle) {
+            const root = fs.realpathSync(bundle), entries = [];
+            function walk(directory) {
+              for (const name of fs.readdirSync(directory).sort()) {
+                const file = path.join(directory, name), stat = fs.lstatSync(file), relative = path.relative(root, file);
+                if (stat.isSymbolicLink()) {
+                  if (!fs.realpathSync(file).startsWith(root + path.sep)) throw Error('Bundle link escapes its own root');
+                  entries.push({ file: relative, link: fs.readlinkSync(file) });
+                } else if (stat.isDirectory()) walk(file);
+                else if (stat.isFile()) entries.push({ file: relative, executable: Boolean(stat.mode & 0o111), sha256: digest(fs.readFileSync(file)) });
+                else throw Error('Unexpected bundle entry type');
+              }
+            }
+            walk(root);
+            if (entries.length < 100) throw Error('Incomplete Mac bundle');
+            cp.execFileSync('codesign', ['--verify', '--deep', '--strict', bundle], { stdio: 'inherit' });
+            const machine = cp.execFileSync('lipo', ['-archs', path.join(bundle, 'Contents', 'MacOS', 'CLI Cockpit')], { encoding: 'utf8' }).trim();
+            if (machine !== (arch === 'arm64' ? 'arm64' : 'x86_64')) throw Error('Wrong bundle architecture');
+            return { entries, sha256: digest(JSON.stringify(entries)) };
+          }
+          const expected = inventory(original);
+          cp.execFileSync('ditto', ['-x', '-k', path.join(directory, `CLI-Cockpit-0.2.17-mac-trial-${arch}.zip`), extracted]);
+          const zip = inventory(path.join(extracted, 'CLI Cockpit.app'));
+          if (zip.sha256 !== expected.sha256) throw Error('ZIP differs from the tested app');
+          const dmgFile = path.join(directory, `CLI-Cockpit-0.2.17-mac-trial-${arch}.dmg`);
+          cp.execFileSync('hdiutil', ['verify', dmgFile], { stdio: 'inherit' });
+          let attached = false;
+          try {
+            cp.execFileSync('hdiutil', ['attach', '-readonly', '-nobrowse', '-mountpoint', mount, dmgFile], { stdio: 'inherit' });
+            attached = true;
+            const dmg = inventory(path.join(mount, 'CLI Cockpit.app'));
+            if (dmg.sha256 !== expected.sha256) throw Error('DMG differs from the tested app');
+            const report = { sourceCommit: source, architecture: arch, bundleFiles: expected.entries.length,
+              bundleTreeSha256: expected.sha256, zipTreeSha256: zip.sha256, dmgTreeSha256: dmg.sha256,
+              codeSignVerified: true, dmgChecksumVerified: true, dmgMountedReadOnly: true };
+            fs.writeFileSync(path.join(directory, 'archive-verification.json'), JSON.stringify(report, null, 2), 'utf8');
+            console.log(JSON.stringify(report));
+          } finally {
+            if (attached) cp.execFileSync('hdiutil', ['detach', mount], { stdio: 'inherit' });
+          }
+
+          NODE
+      - name: Verify the packaged app and its signature
         run: |
           bundle_dir=mac
-          if [[ '${{ matrix.architecture }}' == 'arm64' ]]; then bundle_dir=mac-arm64; fi
-          bundle="release/mac-trial/${{ matrix.architecture }}/$bundle_dir/CLI Cockpit.app"
+          if [ "$TARGET_ARCH" = arm64 ]; then bundle_dir=mac-arm64; fi
+          bundle="release/mac-trial/$TARGET_ARCH/$bundle_dir/CLI Cockpit.app"
           codesign --verify --deep --strict "$bundle"
           file "$bundle/Contents/MacOS/CLI Cockpit"
-          COCKPIT_PACKAGED_EXECUTABLE="$PWD/$bundle/Contents/MacOS/CLI Cockpit" npx --no-install playwright test tests/e2e/macos-trial.spec.ts tests/e2e/circled-numbers.spec.ts tests/e2e/preview-native.spec.ts
-      - name: Collect packages, guide and checksums
-        run: node scripts/collect-macos-trial.mjs ${{ matrix.architecture }}
-      - name: Upload trial packages
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cockpit-mac-trial-${{ matrix.architecture }}
-          path: release/ci/mac-${{ matrix.architecture }}/
-          retention-days: 14
-          if-no-files-found: error
-          compression-level: 0
-      - name: Upload test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cockpit-mac-test-${{ matrix.architecture }}
-          path: test-results/
-          retention-days: 7
-          if-no-files-found: ignore
+          export COCKPIT_PACKAGED_EXECUTABLE="$PWD/$bundle/Contents/MacOS/CLI Cockpit"
+          npx --no-install playwright test tests/e2e/macos-trial.spec.ts tests/e2e/circled-numbers.spec.ts tests/e2e/preview-native.spec.ts tests/e2e/preview-site.spec.ts tests/e2e/preview-lifecycle.spec.ts tests/e2e/circled-input.spec.ts --output test-results-package
+      - name: Attach verified packages directly to the private draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node <<'NODE'
+          // Reviewed proposal only. This does not enable or dispatch GitHub Actions.
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
+
+          (async () => {
+            const source = '448ab724103aa768d688bf4361cc0bef2d6314e5';
+            const repository = 'quest-stack/ai-agent-cli-cockpit';
+            const releaseId = 464232097;
+            const architecture = process.env.TARGET_ARCH;
+            if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(architecture) || process.arch !== architecture) {
+              throw Error('Use the matching native Mac runner');
+            }
+            if (process.env.GITHUB_REPOSITORY !== repository || !/^\d+$/.test(process.env.GITHUB_RUN_ID ?? '') ||
+                execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== source) {
+              throw Error('Repository or application source mismatch');
+            }
+            if (!process.env.GH_TOKEN) throw Error('Missing job-scoped upload token');
+            const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+            if (version !== '0.2.17') throw Error('Unexpected release version');
+            const directory = path.resolve('release', 'mac-trial', architecture);
+            const archiveVerification = JSON.parse(fs.readFileSync(path.join(directory, 'archive-verification.json'), 'utf8'));
+            if (archiveVerification.sourceCommit !== source || archiveVerification.architecture !== architecture ||
+                archiveVerification.bundleFiles < 100 || !/^[a-f0-9]{64}$/.test(archiveVerification.bundleTreeSha256) ||
+                archiveVerification.zipTreeSha256 !== archiveVerification.bundleTreeSha256 ||
+                archiveVerification.dmgTreeSha256 !== archiveVerification.bundleTreeSha256 ||
+                archiveVerification.codeSignVerified !== true || archiveVerification.dmgChecksumVerified !== true ||
+                archiveVerification.dmgMountedReadOnly !== true) throw Error('Archive verification is incomplete');
+            const digest = content => crypto.createHash('sha256').update(content).digest('hex');
+            const files = ['dmg', 'zip'].map(extension => {
+              const name = `CLI-Cockpit-${version}-mac-trial-${architecture}.${extension}`;
+              const file = path.join(directory, name);
+              const stat = fs.lstatSync(file);
+              if (!stat.isFile() || stat.isSymbolicLink()) throw Error('Unsafe artifact type');
+              const content = fs.readFileSync(file);
+              if (extension === 'zip' && (content.length < 4 || content.readUInt32LE(0) !== 0x04034b50)) throw Error('Invalid ZIP');
+              if (extension === 'dmg' && (content.length < 512 || content.subarray(-512, -508).toString('ascii') !== 'koly')) throw Error('Invalid DMG');
+              return { name, file, bytes: content.length, sha256: digest(content) };
+            });
+            const metadata = {
+              sourceCommit: source, workflowRevision: process.env.GITHUB_SHA,
+              workflowRun: `https://github.com/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+              version, platform: process.platform, architecture, nodeVersion: process.version,
+              signing: 'ad-hoc; not Developer ID signed or notarized',
+              archiveVerification,
+              installers: files.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
+            };
+            const metadataName = `build-metadata-macos-${architecture}.json`;
+            const checksumsName = `SHA256SUMS-macos-${architecture}.txt`;
+            fs.writeFileSync(path.join(directory, metadataName), JSON.stringify(metadata, null, 2) + '\n', 'utf8');
+            fs.writeFileSync(path.join(directory, checksumsName), files.map(item => `${item.sha256}  ${item.name}`).join('\n') + '\n', 'utf8');
+            for (const name of [metadataName, checksumsName]) {
+              const file = path.join(directory, name), content = fs.readFileSync(file);
+              files.push({ name, file, bytes: content.length, sha256: digest(content) });
+            }
+
+            const headers = { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' };
+            const endpoint = `https://api.github.com/repos/${repository}`;
+            const read = async suffix => {
+              const response = await fetch(endpoint + suffix, { headers, signal: AbortSignal.timeout(60000) });
+              if (!response.ok) throw Error(`GitHub read failed: ${response.status}`);
+              return response.json();
+            };
+            const release = await read(`/releases/${releaseId}`);
+            const matchingTag = release.tag_name === `v${version}` ||
+              release.tag_name === 'untagged-44036f499c51075ff213' && release.name === 'v0.2.17 — Scoped pane and tab session cleanup';
+            if (!release.draft || !matchingTag || release.target_commitish !== source) {
+              throw Error('Upload only to the matching unpublished candidate');
+            }
+            const uploadUrl = release.upload_url.replace(/\{.*$/, '');
+            if (new URL(uploadUrl).hostname !== 'uploads.github.com') throw Error('Unexpected upload host');
+            const existing = await read(`/releases/${releaseId}/assets?per_page=100`);
+            for (const item of files) {
+              let asset = existing.find(candidate => candidate.name === item.name);
+              if (asset) {
+                if (asset.state !== 'uploaded') throw Error('Existing upload outcome is unknown; reconcile before retry');
+                if (asset.size === item.bytes && asset.digest === `sha256:${item.sha256}`) continue;
+                throw Error('Existing draft asset differs; read back the draft before retrying');
+              }
+              const response = await fetch(uploadUrl + '?name=' + encodeURIComponent(item.name), {
+                method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': String(item.bytes) },
+                body: fs.readFileSync(item.file), signal: AbortSignal.timeout(600000),
+              });
+              if (!response.ok) throw Error(`Upload failed: ${response.status}; reconcile before retry`);
+              asset = await response.json();
+              if (asset.state !== 'uploaded' || asset.size !== item.bytes || asset.digest !== `sha256:${item.sha256}`) {
+                throw Error('Uploaded artifact digest mismatch');
+              }
+              console.log(`Verified draft asset ${item.name}: ${item.sha256}`);
+            }
+            if (!(await read(`/releases/${releaseId}`)).draft) throw Error('Release unexpectedly published');
+          })().catch(error => { console.error(error.message); process.exitCode = 1; });
+
+          NODE
