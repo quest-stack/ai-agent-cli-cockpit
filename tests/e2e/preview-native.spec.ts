@@ -16,6 +16,12 @@ import type { ServerResponse } from "node:http";
 import type { PreviewSnapshot } from "../../src/shared/preview";
 import type { SpawnSessionRequest } from "../../src/shared/types";
 
+// Hosted desktops can start in the single-pane layout.
+async function ensureSplitViewport(page: Page) {
+  const viewport=await page.evaluate(()=>({width:window.innerWidth,height:window.innerHeight}));
+  if (viewport.width<1440) await page.setViewportSize({...viewport,width:1440});
+}
+
 interface NativeFixture {
   app: ElectronApplication; page: Page; directory: string; url: string;
   setHtml: (html: string) => void;
@@ -2015,6 +2021,7 @@ test("find, pin and reopen a recent local document",async({cockpit})=>{
 test("artifact library and cross-tab pin reuse the source view",async({cockpit},info)=>{
   test.setTimeout(100000);
   const {page,app}=cockpit;
+  await ensureSplitViewport(page);
   await page.locator('[data-tour-target="settings"]').click();
   await page.getByTestId("ui-modern").click();
   await page.keyboard.press("Escape");
@@ -2023,7 +2030,7 @@ test("artifact library and cross-tab pin reuse the source view",async({cockpit},
   const id=await cockpit.add(file);
   await expect.poll(()=>guestText(cockpit,id)).toContain("CrossTabFixture");
   await page.getByRole("button",{name:"ほかのタブでも表示"}).click();
-  await page.keyboard.press("Control+Shift+t");
+  await page.keyboard.press(process.platform==="darwin"?"Meta+Shift+t":"Control+Shift+t");
   const active=page.locator("[data-active-tab-panel]");
   await expect(active.getByTestId("shared-surface")).toBeVisible();
   await expect.poll(()=>app.evaluate(({BrowserWindow},source)=>BrowserWindow.getAllWindows()[0].contentView.children.some(v=>
@@ -2319,6 +2326,7 @@ test("Office desktop previews only explicit files as PDF",async({cockpit})=>{
 test("Codex article and video links open from both hard-wrapped rows", async ({cockpit})=>{
   test.setTimeout(90000);
   const {app,page,directory}=cockpit;
+  await ensureSplitViewport(page);
   await app.evaluate(({ipcMain})=>{
     ipcMain.removeHandler("cockpit:pty-spawn");
     ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
@@ -2365,6 +2373,7 @@ test("Codex article and video links open from both hard-wrapped rows", async ({c
 test("double click opens the chosen wrapped document and screen picker follows the terminal", async ({cockpit},info)=>{
   test.setTimeout(90000);
   const {app,page,directory}=cockpit;
+  await ensureSplitViewport(page);
   await app.evaluate(({ipcMain})=>{
     ipcMain.removeHandler("cockpit:pty-spawn");
     ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
@@ -2635,6 +2644,7 @@ test("font defaults from release notes persist and respect individual terminals"
 test("focus mode gives the PDF more height without losing the conversation or current page",async({cockpit},info)=>{
   test.setTimeout(85000);
   const {page,app,directory}=cockpit;
+  await ensureSplitViewport(page);
   const button=(name:string)=>page.getByRole("button",{name,exact:true});
   await button("設定").click();
   await page.getByTestId("ui-modern").click();
