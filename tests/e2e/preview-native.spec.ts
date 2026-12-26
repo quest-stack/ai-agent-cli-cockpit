@@ -2173,6 +2173,9 @@ test("review markup attaches only to an explicitly selected draft without sendin
   await editor.getByLabel("指摘 1").fill("月額と11か月分の内訳を追記");
   await editor.getByLabel("全体への指示").fill("合計金額は変更せず、初年度の費用だと分かるようにしてください。");
   await editor.screenshot({path:info.outputPath("estimate.png")});
+  // The terminal deliberately refuses to paste within 800 ms of output.
+  // A packaged build can finish the entire annotation flow in under 600 ms.
+  await page.waitForTimeout(1000);
   await editor.getByRole("button",{name:"端末に貼り付ける"}).click();
   await expect(editor).toHaveCount(0);
   const writes=await app.evaluate(({ipcMain})=>Reflect.get(ipcMain,"testReviewWrites") as {sessionId:string;data:string}[]);
