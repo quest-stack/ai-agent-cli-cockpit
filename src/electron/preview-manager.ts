@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, realpath, readFile, rename, writeFile, rm } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { clipboard, dialog, session, WebContentsView, webContents } from "electron";
+import { BaseWindow, clipboard, dialog, session, shell, WebContentsView, webContents } from "electron";
 
-import { localPreviewUrl, previewCaptureMetricsSchema, previewPdfMetricsSchema, previewSavedSchema, previewViewportSchema } from "../shared/preview";
+import { officeEdits, renderOffice, OfficePreviewError } from "./office-preview";
+import { officeFile, localPreviewUrl, previewCaptureMetricsSchema, previewPdfMetricsSchema, previewSavedSchema, previewViewportSchema } from "../shared/preview";
+import { attachmentPaths } from "./claude-attachments";
 import { ContextPreviewInput } from "../shared/preview-context-input";
 import { cacheGrant, createGrant, createPreviewCache, escapeHtml, fileResponse, grantDocument, PREVIEW_SCHEME, previewKind, resolvePreviewAsset, resolvePreviewCandidates, resolvePreviewSiteAsset, signature } from "./preview-files";
 import { PreviewPageReview } from "./preview-page-review";
@@ -19,20 +22,25 @@ import type { PreviewCapture, PreviewRequest, PreviewResult, PreviewSnapshot, Pr
 import type { PreviewGrant } from "./preview-files";
 
 interface TargetRecord {
+  markups?: Set<string>;
   tabId: string;
   target: PreviewTarget;
   grant?: PreviewGrant;
+  query?: string;
   view?: WebContentsView;
   pendingStamp?: string;
+  hiddenAt?: number;
   loadedRevision?: number;
   loading?: boolean;
   loadPromise?: Promise<void>;
-  scroll?: { x: number; y: number; time: number; zoom: boolean };
+  scroll?: { x: number; y: number; time: number; zoom: number };
   fullscreen?: boolean;
   emulation?: string;
 }
 
 export class PreviewManager {
+  private floating?: { record: TargetRecord; host: BaseWindow };
+  private readonly positions = new Map<string, { scroll?: TargetRecord["scroll"]; pdf?: string }>();
   private readonly records = new Map<string, TargetRecord>();
   private readonly previewSession = session.fromPartition(`cockpit-preview-${randomUUID()}`);
   // Chromium blocks PDF extension modules in an in-memory partition. Keep only
@@ -41,10 +49,12 @@ export class PreviewManager {
   private window: BrowserWindow | null = null;
   private active: { id: string; tabId: string; bounds: Rectangle; viewport?: PreviewViewport } | null = null;
   private cacheDirectory = "";
+  private officePending?: { tabId: string; cancelled: boolean };
   private pageReview?: PreviewPageReview;
   private pollTimer?: ReturnType<typeof setInterval>;
   private polling = false;
   private captureInProgress = false;
+  private markupBytes = 0;
   private disposed = false;
   private saving: Promise<void> = Promise.resolve();
   private requestedOpening: Promise<void> = Promise.resolve();
@@ -55,7 +65,8 @@ export class PreviewManager {
   private readonly cacheVersions = new Map<string, string[]>();
 
   constructor(private readonly dataDirectory: string, private readonly changed: (snapshot: PreviewSnapshot) => void,
-    private readonly sessionDirectory: (tabId: string, sessionId: string) => string | undefined = () => undefined) {}
+    private readonly sessionDirectory: (tabId: string, sessionId: string) => string | undefined = () => undefined,
+    private readonly claudeId:(sessionId:string)=>string|undefined=()=>undefined) {}
 
   forgetInput(sessionId: string): void { this.contextInputs.delete(sessionId); }
 
@@ -127,6 +138,7 @@ export class PreviewManager {
       if (parsed.success) for (const tab of parsed.data) {
         if (allowed && !allowed.has(tab.tabId)) { removed = true; continue; }
         for (const item of tab.targets) {
+          if (officeFile(item.source)) { removed = true; continue; }
           const kind = previewKind(item.source);
           if (kind && !this.records.has(item.id)) this.records.set(item.id, { tabId: tab.tabId,
             target: { ...item, name: this.targetName(item.source, item.siteRoot), kind, revision: 0, updated: false } });
@@ -152,6 +164,7 @@ export class PreviewManager {
   private save(): void {
     const tabs = new Map<string, Array<{ id: string; source: string; siteRoot?: string }>>();
     for (const record of this.records.values()) {
+      if (officeFile(record.target.source)) continue;
       const items = tabs.get(record.tabId) ?? [];
       items.push({ id: record.target.id, source: record.target.source, siteRoot: record.target.siteRoot }); tabs.set(record.tabId, items);
     }
@@ -167,36 +180,74 @@ export class PreviewManager {
     try {
       if (this.disposed) return { ok: false, error: "failed" };
       if (request.action === "discover") {
-        const discovery = await resolvePreviewCandidates(this.sessionDirectory(request.tabId, request.sessionId), request.paths);
+        let directory=this.sessionDirectory(request.tabId,request.sessionId);
+        // A newly mounted terminal can receive a click before the 300 ms workspace save.
+        // Retry only that tab/session mapping, never substitute another working folder.
+        if(request.manual && !directory){
+          for(let retry=0;retry<6 && !directory;retry++){
+            await new Promise<void>(resolve=>setTimeout(resolve,100));
+            if(this.disposed) return {ok:false,error:"failed"};
+            directory=this.sessionDirectory(request.tabId,request.sessionId);
+          }
+        }
+        const id=request.manual && request.attachments?.length ? this.claudeId(request.sessionId) : undefined;
+        const originals=id && directory ? await attachmentPaths(directory,id,request.paths.filter(path=>request.attachments?.includes(path))) : undefined;
+        const paths=[...new Set(request.paths.flatMap(path=>originals?.has(path)?[...originals.get(path)!]:[path]))];
+        const discovery=await resolvePreviewCandidates(directory,paths.slice(0,12),true,request.manual);
+        for(let offset=12;offset<paths.length;offset+=12){
+          const extra=await resolvePreviewCandidates(directory,paths.slice(offset,offset+12),true,request.manual);
+          discovery.files.push(...extra.files);
+          discovery.unresolved ||= extra.unresolved;
+        }
+        if(id && (this.claudeId(request.sessionId)!==id || this.sessionDirectory(request.tabId,request.sessionId)!==directory)) return {ok:false,error:"invalid"};
         return { ok: true, value: this.snapshot(request.tabId), discovery };
       } else if (request.action === "pick" || request.action === "pick-site") {
         if (!this.window) return { ok: false, error: "failed" };
+        const defaultPath=request.sessionId ? this.sessionDirectory(request.tabId,request.sessionId) : undefined;
         const result = await dialog.showOpenDialog(this.window, request.action === "pick-site"
-          ? { title: t("サイトのフォルダーを開く"), properties: ["openDirectory"] }
-          : { properties: ["openFile"], filters: [{ name: "Preview", extensions: ["html", "htm", "md", "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "mp4"] }] });
-        if (!result.canceled && result.filePaths[0]) return this.request({ action: "add", tabId: request.tabId, source: result.filePaths[0] });
+          ? { defaultPath, title: t("サイトのフォルダーを開く"), properties: ["openDirectory"] }
+          : { defaultPath, properties: ["openFile"], filters: [{ name: "Preview", extensions: ["html", "htm", "md", "txt", "csv", "tsv", "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "mp4", ...(process.platform === "win32" ? ["docx","xlsx","pptx"] : [])] }] });
+        if (!result.canceled && result.filePaths[0]) return this.request({ action: "add", tabId: request.tabId, source: result.filePaths[0], officeConfirmed: officeFile(result.filePaths[0]) });
       } else if (request.action === "add") {
         const url = localPreviewUrl(request.source);
         if (/^\w+:\/\//u.test(request.source) && !url) return { ok: false, error: "invalid" };
         if (url && request.siteRoot) return { ok: false, error: "invalid" };
         const grant = url ? undefined : await createGrant(randomUUID(), request.source, request.siteRoot);
         const source = url ?? grant!.source;
+        const office = !url && officeFile(source);
+        if (office && (!request.officeConfirmed || !officeFile(request.source) || request.siteRoot)) return {ok:false,error:"invalid"};
+        if(office && grant && request.printOffice) grant.kind="pdf";
         const key = (value?: string): string | undefined => process.platform === "win32" ? value?.toLowerCase() : value;
-        const existing = [...this.records.values()].find((item) => item.tabId === request.tabId && key(item.target.source) === key(source) && key(item.target.siteRoot) === key(grant?.siteRoot));
+        const existing = [...this.records.values()].find((item) => item.tabId === request.tabId && (!office || item.target.kind===grant?.kind) && key(item.target.source) === key(source) && key(item.target.siteRoot) === key(grant?.siteRoot));
         let focusId = existing?.target.id;
         if (!existing) {
           if (this.snapshot(request.tabId).targets.length >= 20 || new Set([...this.records.values()].map((item) => item.tabId)).size >= 32 && ![...this.records.values()].some((item) => item.tabId === request.tabId)) return { ok: false, error: "failed" };
           const id = grant?.id ?? randomUUID();
           focusId = id;
-          const record: TargetRecord = { tabId: request.tabId, target: { id, kind: grant?.kind ?? "web", name: this.targetName(source, grant?.siteRoot), source, ...(grant?.siteRoot ? { siteRoot: grant.siteRoot } : {}), revision: 0, updated: false }, grant };
+          const record: TargetRecord = { tabId: request.tabId, target: { id, kind: grant?.kind ?? "web", name: this.targetName(source, grant?.siteRoot)+(office && request.printOffice?" · PDF":""), source, ...(grant?.siteRoot ? { siteRoot: grant.siteRoot } : {}), revision: 0, updated: false }, grant };
+          // A conversion may take seconds. Do not expose a pending record to poll/show.
+          if (office && grant) {
+            if (this.officePending) return {ok:false,error:"office-busy"};
+            const pending = {tabId:request.tabId,cancelled:false};
+            this.officePending = pending;
+            try { await cacheGrant(grant, this.cacheDirectory); }
+            finally { this.officePending = undefined; }
+            if (pending.cancelled || this.disposed || this.snapshot(request.tabId).targets.length >= 20) {
+              if (grant.cached) await rm(grant.cached,{force:true});
+              return {ok:false,error:"failed"};
+            }
+          }
           this.records.set(id, record);
-          if (grant) await this.prepare(record);
+          if (grant) await this.prepare(record, office);
           this.save(); this.emit(record);
         }
         return { ok: true, value: { ...this.snapshot(request.tabId), focusId } };
       } else if (request.action === "hide") {
         if (this.active?.tabId === request.tabId) this.hide();
       } else if (request.action === "clear") {
+        if (this.floating?.record.tabId===request.tabId) this.dock();
+        for(const key of this.positions.keys()) if(key.startsWith(request.tabId+"\n")) this.positions.delete(key);
+        if (this.officePending?.tabId === request.tabId) this.officePending.cancelled = true;
         if (this.active?.tabId === request.tabId) this.hide();
         for (const [id, record] of this.records) if (record.tabId === request.tabId) {
           this.pageReview?.remove(id);
@@ -208,6 +259,86 @@ export class PreviewManager {
       } else if (request.action !== "list") {
         const record = this.records.get(request.targetId);
         if (!record || record.tabId !== request.tabId) return { ok: false, error: "invalid" };
+        if (request.action === "popout") {
+          if (!this.window || !record.view || this.active?.id!==record.target.id || record.loading || this.captureInProgress || record.fullscreen) return {ok:false,error:"busy"};
+          if (this.floating?.record===record) this.dock();
+          else this.detachReader(record, record.view);
+          return {ok:true,value:this.snapshot(request.tabId)};
+        }
+        if (request.action === "sheet") {
+          if (!record.grant?.sheets || (request.sheet && !record.grant.sheets.includes(request.sheet))) return {ok:false,error:"invalid"};
+          await this.prepare(record,false,request.sheet,request.range??"");
+          if (this.active?.id===record.target.id) await this.load(record);
+          return {ok:true,value:this.snapshot(request.tabId)};
+        }
+        if(request.action==="save-office-copy"){
+          const grant=record.grant,view=record.view,revision=record.target.revision;
+          if(!this.window || !grant || !view || grant.kind!=="office" || record.loading || record.target.updated ||
+            !officeFile(grant.source) || (this.active?.id!==record.target.id && !record.target.detached))return {ok:false,error:"invalid"};
+          const valid=async()=>this.records.get(record.target.id)===record && record.view===view &&
+            record.target.revision===revision && !record.target.updated && await signature(grant.source)===grant.dependencies.get(grant.source);
+          const payload=await view.webContents.executeJavaScript("window.getOfficeChanges?.()");
+          const parsed=officeEdits.safeParse(payload);
+          if(!parsed.success || !await valid())return {ok:false,error:"invalid"};
+          const ext=extname(grant.source);
+          const picked=await dialog.showSaveDialog(this.window,{
+            title:t("コピーの保存先を選ぶ"),
+            defaultPath:join(dirname(grant.source),basename(grant.source,ext)+"-edited"+ext),
+            filters:[{name:ext.slice(1).toUpperCase(),extensions:[ext.slice(1)]}]
+          });
+          if(picked.canceled)return {ok:true,value:this.snapshot(record.tabId)};
+          const dest=picked.filePath;
+          if(!dest||extname(dest).toLowerCase()!==ext.toLowerCase()||!/^[a-z]:[\\/][^:]+$/iu.test(dest)||!await valid())return {ok:false,error:"invalid"};
+          const tmp=join(this.cacheDirectory,randomUUID()+ext.toLowerCase());
+          try {
+            await renderOffice(grant.source,tmp,"","",false,parsed.data);
+            if(!await valid() || JSON.stringify(await view.webContents.executeJavaScript("window.getOfficeChanges?.()"))!==JSON.stringify(payload))return {ok:false,error:"invalid"};
+            await copyFile(tmp,dest,constants.COPYFILE_EXCL);
+            await view.webContents.executeJavaScript("window.officeSaved?.()").catch(()=>undefined);
+            return {ok:true,value:this.snapshot(record.tabId),officeSaved:dest};
+          } finally {await rm(tmp,{force:true}).catch(()=>undefined)}
+        }
+        if (request.action === "open-office") {
+          const file = record.grant?.source;
+          if (!file || !officeFile(file) || !["pdf","office"].includes(record.target.kind) || !record.grant?.cached ||
+            await realpath(file) !== file || await signature(file) !== record.grant.dependencies.get(file)) {
+            return {ok:false,error:"invalid"};
+          }
+          if (await shell.openPath(file)) return {ok:false,error:"failed"};
+          return {ok:true,value:this.snapshot(request.tabId)};
+        }
+        if (request.action === "read-markup") {
+          if(!record.markups?.has(request.path) || await realpath(request.path)!==request.path) return {ok:false,error:"invalid"};
+          const image=await readFile(request.path);
+          return {ok:true,value:this.snapshot(request.tabId),markupImage:"data:image/png;base64,"+image.toString("base64")};
+        }
+        if (request.action === "markup") {
+          if (record.target.revision !== request.revision || record.target.updated || record.target.error) return {ok:false,error:"invalid"};
+          const bytes = Buffer.from(request.image.slice("data:image/png;base64,".length),"base64");
+          if (bytes.length < 33 || bytes.subarray(0,8).toString("hex") !== "89504e470d0a1a0a" ||
+              bytes.readUInt32BE(16)>1600 || bytes.readUInt32BE(20)>1600) return {ok:false,error:"invalid"};
+          if (this.markupBytes + bytes.length > 64*1024*1024) return {ok:false,error:"too-large"};
+          const markupPath=join(this.cacheDirectory,randomUUID()+".png");
+          this.markupBytes+=bytes.length;
+          try { await writeFile(markupPath,bytes,{flag:"wx",mode:0o600}); }
+          catch (error) { this.markupBytes-=bytes.length; throw error; }
+          this.generatedCaches.add(markupPath);
+          (record.markups??=new Set()).add(markupPath);
+          return {ok:true,value:this.snapshot(request.tabId),markupPath};
+        }
+        if (request.action === "reveal") {
+          if (!record.grant) return { ok:false, error:"invalid" };
+          shell.showItemInFolder(record.grant.source);
+          return { ok:true, value:this.snapshot(request.tabId) };
+        }
+        if (request.action === "find") {
+          const contents = record.view?.webContents;
+          if (this.active?.id !== request.targetId || !contents || contents.isDestroyed()) return { ok:false, error:"invalid" };
+          if (!request.text) contents.stopFindInPage("clearSelection");
+          else contents.findInPage(request.text, { forward:request.forward, findNext:record.query !== request.text });
+          record.query = request.text;
+          return { ok:true, value:this.snapshot(request.tabId) };
+        }
         if (request.action === "history") {
           return { ok: true, value: this.snapshot(request.tabId), versions: this.pageReview?.list(record.target.id) ?? [] };
         } else if (request.action === "compare-versions") {
@@ -297,9 +428,13 @@ export class PreviewManager {
           }
           } finally { this.captureInProgress = false; }
         } else if (request.action === "remove") {
+          if(this.floating?.record===record) this.dock();
+          await this.rememberPosition(record);
           this.pageReview?.remove(record.target.id);
           if (this.active?.id === request.targetId) this.hide();
           if (record.view) { this.window?.contentView.removeChildView(record.view); record.view.webContents.close(); }
+          for (const path of this.cacheVersions.get(request.targetId) ?? []) this.retiredCaches.add(path);
+          this.cacheVersions.delete(request.targetId);
           this.records.delete(request.targetId); this.save(); this.emit(record);
         } else if (request.action === "refresh") {
           if (localPreviewUrl(record.target.source)) { record.target.revision++; record.target.error = undefined; }
@@ -308,9 +443,10 @@ export class PreviewManager {
           this.emit(record);
         } else {
           if (this.active?.id !== record.target.id) this.hide();
+          record.hiddenAt = undefined;
           this.active = { id: record.target.id, tabId: record.tabId, bounds: request.bounds, viewport: record.target.kind === "web" ? request.viewport : undefined };
           if (record.target.revision === 0 && !localPreviewUrl(record.target.source)) await this.prepare(record);
-          else if (record.target.updated && !["pdf", "video"].includes(record.target.kind)) {
+          else if (record.target.updated && !["pdf", "video", "office"].includes(record.target.kind)) {
             await this.prepare(record);
             if (record.grant) for (const path of record.grant.dependencies.keys()) record.grant.dependencies.set(path, await signature(path));
           }
@@ -321,7 +457,7 @@ export class PreviewManager {
         }
       }
       return { ok: true, value: this.snapshot(request.tabId) };
-    } catch { return { ok: false, error: "missing" }; }
+    } catch (error) { return { ok: false, error: error instanceof OfficePreviewError ? error.reason : "missing" }; }
   }
 
   private async screenshot(record: TargetRecord, destination: "clipboard" | "file"): Promise<PreviewResult> {
@@ -368,12 +504,22 @@ export class PreviewManager {
     }
   }
 
-  private async prepare(record: TargetRecord): Promise<void> {
+  private async prepare(record: TargetRecord, prepared = false, sheet?:string,range?:string): Promise<void> {
     try {
       if (!record.grant) record.grant = await createGrant(record.target.id, record.target.source, record.target.siteRoot);
-      await cacheGrant(record.grant, this.cacheDirectory);
+      if (!prepared) await cacheGrant(record.grant, this.cacheDirectory, sheet,range);
+      if(record.grant.sheets) {
+        record.target.sheets=record.grant.sheets;
+        record.target.range=record.grant.range;
+        record.target.formulas=record.grant.formulas;
+        record.target.sheet=record.grant.sheet;
+      }
       if (record.grant.cached) {
         this.generatedCaches.add(record.grant.cached);
+        if (this.records.get(record.target.id) !== record) {
+          this.retiredCaches.add(record.grant.cached);
+          return;
+        }
         const versions = this.cacheVersions.get(record.target.id) ?? [];
         versions.push(record.grant.cached);
         while (versions.length > 2) this.retiredCaches.add(versions.shift()!);
@@ -381,7 +527,10 @@ export class PreviewManager {
       }
       record.target.revision = record.grant.revision;
       record.target.updated = false; record.target.error = undefined;
-    } catch { record.target.error = "missing"; }
+    } catch (error) {
+      if (error instanceof OfficePreviewError) throw error;
+      record.target.error = "missing";
+    }
     this.emit(record);
   }
   private targetName(source: string, siteRoot?: string): string {
@@ -404,10 +553,76 @@ export class PreviewManager {
       if (result.ok && !this.disposed) this.changed({ ...result.value, requestedOpen: true });
     } catch { /* A missing or escaped page never opens another application. */ }
   }
+  // Reparent the existing sandboxed view instead of loading a duplicate.
+  private detachReader(record: TargetRecord, view: WebContentsView): void {
+    this.dock();
+    const host = new BaseWindow({ title: record.target.name, width: 980, height: 800, minWidth: 320, minHeight: 240, show: false });
+    const fit = () => {
+      if (host.isDestroyed() || view.webContents.isDestroyed()) return;
+      const [width,height] = host.getContentSize();
+      view.setBounds({x:0,y:0,width,height});
+    };
+    this.floating={record,host};
+    host.on("resize",fit);
+    host.on("close",()=>{ if(this.floating?.host===host) this.dock(false); });
+    try {
+      if(record.emulation){view.webContents.disableDeviceEmulation();record.emulation=undefined;}
+      this.window!.contentView.removeChildView(view);
+      host.contentView.addChildView(view);
+      record.target.detached=true;
+      fit(); host.show(); this.emit(record);
+    } catch(error){ this.dock(); throw error; }
+  }
+
+  private dock(close=true): void {
+    if(!this.floating) return;
+    const {record,host}=this.floating;
+    this.floating=undefined;
+    delete record.target.detached;
+    const view=record.view;
+    if(view && !host.isDestroyed()) host.contentView.removeChildView(view);
+    if(view && !view.webContents.isDestroyed() && !this.disposed && this.window && !this.window.isDestroyed()){
+      const active=this.active?.id===record.target.id;
+      view.setVisible(active);
+      view.webContents.setAudioMuted(!active);
+      this.window.contentView.addChildView(view);
+      if(active) this.clampBounds();
+      else record.hiddenAt=Date.now();
+      this.emit(record);
+    }
+    if(close && !host.isDestroyed()) host.close();
+  }
+
+  private async rememberPosition(record: TargetRecord): Promise<void> {
+    const wc=record.view?.webContents;
+    if(!record.grant || officeFile(record.target.source)) return;
+    let pdf: string|undefined;
+    let scroll=record.scroll;
+    if(wc && !wc.isDestroyed()) {
+      const read = async () => {
+        if(record.target.kind==="pdf"){
+          const viewer=wc.mainFrame.framesInSubtree.find(f=>f.url.startsWith("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/"));
+          const position=await viewer?.executeJavaScript("(()=>{const t=document.querySelector('pdf-viewer')?.shadowRoot?.querySelector('viewer-toolbar');return [t?.pageNo,t?.viewportZoom]})()");
+          if(Array.isArray(position) && Number.isSafeInteger(position[0]) && position[0]>0 && Number.isFinite(position[1]) && position[1]>0)
+            pdf="page="+position[0]+"&zoom="+Math.round(position[1]*100);
+        } else {
+          const state=await wc.executeJavaScript("({x:scrollX,y:scrollY,time:document.querySelector('video')?.currentTime||0,zoom:Number(document.getElementById('image')?.dataset.zoom)||0})");
+          if(state && [state.x,state.y,state.time].every(Number.isFinite)) scroll=state;
+        }
+      };
+      await Promise.race([read().catch(()=>undefined),new Promise(resolve=>setTimeout(resolve,250))]);
+    }
+    if(!pdf && !scroll) return;
+    const key=record.tabId+"\n"+record.target.source;
+    this.positions.delete(key);
+    this.positions.set(key,{pdf,scroll});
+    if(this.positions.size>40) this.positions.delete(this.positions.keys().next().value!);
+  }
+
   private clampBounds(): void {
     if (!this.active || !this.window) return;
     const record = this.records.get(this.active.id);
-    if (!record?.view) return;
+    if (!record?.view || record.target.detached) return;
     const view = record.view;
     const [width, height] = this.window.getContentSize();
     if (record?.fullscreen) {
@@ -432,10 +647,12 @@ export class PreviewManager {
   private hide(): void {
     const old = this.active ? this.records.get(this.active.id) : undefined;
     this.active = null;
-    if (!old?.view || old.view.webContents.isDestroyed()) return;
+    if (!old?.view || old.target.detached || old.view.webContents.isDestroyed()) return;
+    if (old.query) { old.view.webContents.stopFindInPage("clearSelection"); old.query=undefined; }
+    old.hiddenAt = Date.now();
     old.view.setVisible(false);
     old.view.webContents.setAudioMuted(true);
-    void old.view.webContents.executeJavaScript(`(()=>{if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});document.querySelectorAll('video,audio').forEach(v=>v.pause());return {x:scrollX,y:scrollY,time:document.querySelector('video')?.currentTime||0,zoom:document.getElementById('image')?.classList.contains('zoomed')||false}})()`)
+    void old.view.webContents.executeJavaScript(`(()=>{if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});document.querySelectorAll('video,audio').forEach(v=>v.pause());return {x:scrollX,y:scrollY,time:document.querySelector('video')?.currentTime||0,zoom:Number(document.getElementById('image')?.dataset.zoom)||0}})()`)
       .then((value: unknown) => { if (value && typeof value === "object" && "time" in value) old.scroll = value as TargetRecord["scroll"]; }).catch(() => undefined);
   }
   private load(record: TargetRecord): Promise<void> {
@@ -492,32 +709,39 @@ export class PreviewManager {
         view.webContents.on("will-attach-webview", (event) => event.preventDefault());
         view.webContents.on("enter-html-full-screen", () => { record.fullscreen = true; this.clampBounds(); });
         view.webContents.on("leave-html-full-screen", () => { record.fullscreen = false; this.clampBounds(); });
-        view.webContents.on("render-process-gone", () => { record.target.error = "unsupported"; this.emit(record); });
+        view.webContents.on("render-process-gone", () => { if (record.view !== view) return; record.target.error = "unsupported"; this.emit(record); });
         view.webContents.on("did-fail-load", (_event, code, _description, _url, isMainFrame) => {
-          if (isMainFrame && code !== -3) { record.target.error = "missing"; this.emit(record); }
+          if (record.view === view && isMainFrame && code !== -3) { record.target.error = "missing"; this.emit(record); }
         });
         view.webContents.on("did-finish-load", () => {
+          if (record.view !== view) return;
           // Navigation can reset Chromium's emulation even when its key is unchanged.
           record.emulation = undefined;
           if (this.active?.id === record.target.id) this.clampBounds();
           this.emit(record);
           if (record.scroll) {
             const state = record.scroll;
-            void view.webContents.executeJavaScript(`(()=>{scrollTo(${Number(state.x) || 0},${Number(state.y) || 0});const v=document.querySelector('video');if(v){v.pause();const restore=()=>{v.currentTime=Math.min(${Number(state.time) || 0},v.duration||0);v.pause()};if(v.readyState>=1)restore();else v.addEventListener('loadedmetadata',restore,{once:true})}if(${Boolean(state.zoom)})document.getElementById('image')?.classList.add('zoomed')})()`).catch(() => undefined);
+            void view.webContents.executeJavaScript(`(()=>{if(${record.target.kind === 'image'} && typeof render==='function')render(${Number(state.zoom)||0});scrollTo(${Number(state.x) || 0},${Number(state.y) || 0});const v=document.querySelector('video');if(v){v.pause();const restore=()=>{v.currentTime=Math.min(${Number(state.time) || 0},v.duration||0);v.pause()};if(v.readyState>=1)restore();else v.addEventListener('loadedmetadata',restore,{once:true})}})()`).catch(() => undefined);
           }
-          if (this.active?.id !== record.target.id) {
+          if (this.active?.id !== record.target.id && !record.target.detached) {
             view.setVisible(false); view.webContents.setAudioMuted(true);
             void view.webContents.executeJavaScript("document.querySelectorAll('video,audio').forEach(v=>v.pause())").catch(() => undefined);
           }
         });
       }
       if (record.view.webContents.getURL()) {
-        const old = await record.view.webContents.executeJavaScript(`(()=>{const v=document.querySelector('video');if(v)v.pause();return {x:scrollX,y:scrollY,time:v?.currentTime||0,zoom:document.getElementById('image')?.classList.contains('zoomed')||false}})()`).catch(() => undefined) as TargetRecord["scroll"];
+        const old = await record.view.webContents.executeJavaScript(`(()=>{const v=document.querySelector('video');if(v)v.pause();return {x:scrollX,y:scrollY,time:v?.currentTime||0,zoom:Number(document.getElementById('image')?.dataset.zoom)||0}})()`).catch(() => undefined) as TargetRecord["scroll"];
         if (old) record.scroll = old;
+      }
+      const key=record.tabId+"\n"+record.target.source;
+      const remembered=this.positions.get(key);
+      if(remembered){
+        record.scroll??=remembered.scroll;
+        this.positions.delete(key);
       }
       // Chromium's PDF extension does not reliably inject into a custom-scheme
       // document. Grant exactly this immutable PDF cache URL in the isolated session.
-      const url = record.target.kind === "pdf" && record.grant?.cached ? `${pathToFileURL(record.grant.cached).href}#view=FitH&navpanes=0`
+      const url = record.target.kind === "pdf" && record.grant?.cached ? `${pathToFileURL(record.grant.cached).href}#${remembered?.pdf??"view=FitH"}&navpanes=${/\.pptx$/iu.test(record.target.source)?1:0}`
         : localPreviewUrl(record.target.source) ?? `${PREVIEW_SCHEME}://${record.target.id}${record.grant?.siteRoot ? this.sitePath(record.grant) : `/${encodeURIComponent(basename(record.target.source))}`}?v=${record.target.revision}`;
       const focusedBeforeLoad = webContents.getFocusedWebContents();
       await record.view.webContents.loadURL(url);
@@ -562,6 +786,7 @@ export class PreviewManager {
         }
         return new globalThis.Response(await grantDocument(grant), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; object-src 'none'; frame-src 'none'; form-action 'none'" } });
       }
+      if (grant.kind==="office") return new globalThis.Response(null,{status:404});
       const asset = isMain ? grant.cached : await resolvePreviewAsset(grant, url.pathname);
       if (!asset) return new globalThis.Response(escapeHtml("Asset unavailable"), { status: 403 });
       if (asset !== grant.cached && grant.dependencies.size < 200) grant.dependencies.set(asset, await signature(asset));
@@ -571,22 +796,54 @@ export class PreviewManager {
     } catch { return new globalThis.Response(null, { status: 404 }); }
   }
 
+  // Retain the last two hidden static readers for quick switches. Never evict
+  // web forms, PDF viewers, videos, active targets or an in-flight capture.
+  private releaseHiddenReaders(): void {
+    if (!this.window || this.captureInProgress || this.disposed) return;
+    const now = Date.now();
+    const hidden: TargetRecord[] = [];
+    for (const record of this.records.values()) {
+      if (record.hiddenAt === undefined || !record.view || record.loading || record.loadPromise ||
+          record.fullscreen || record.target.detached || this.active?.id === record.target.id || !record.grant?.cached) continue;
+      if (record.target.kind === "markdown" || record.target.kind === "image" ||
+          (record.target.kind === "office" && !record.view.webContents.isDestroyed() && record.view.webContents.getTitle()==="reader")) hidden.push(record);
+    }
+    hidden.sort((a,b) => b.hiddenAt! - a.hiddenAt!);
+    for (const [index, record] of hidden.entries()) {
+      if (index < 2 && now - record.hiddenAt! < 60_000) continue;
+      const view = record.view!;
+      this.window.contentView.removeChildView(view);
+      record.view = undefined;
+      record.hiddenAt = undefined;
+      record.loadedRevision = undefined;
+      if (!view.webContents.isDestroyed()) view.webContents.close();
+    }
+  }
+
+  private pollCycle = 0;
   private async poll(): Promise<void> {
     if (this.polling || this.disposed) return;
     this.polling = true;
     try {
+      this.releaseHiddenReaders();
+      this.pollCycle = (this.pollCycle + 1) % 4;
       for (const record of this.records.values()) {
         if (!record.grant || record.loading) continue;
+        const visible = () => this.active?.id === record.target.id || this.floating?.record === record;
+        if (!visible() && this.pollCycle !== 1 && !record.pendingStamp) continue;
         const parts: string[] = [];
         let changed = false;
         try {
           for (const [path, previous] of record.grant.dependencies) { const current = await signature(path); parts.push(current); if (current !== previous) changed = true; }
           const fingerprint = parts.join("|");
-          if (record.target.error === "missing") { record.target.error = undefined; changed = true; }
+          if (record.target.error === "missing" && !changed && record.loadedRevision === record.target.revision) {
+            record.target.error = undefined;
+            this.emit(record);
+          } else if (record.target.error === "missing") { changed = true; }
           if (changed && record.pendingStamp === fingerprint) {
             const firstUpdate = !record.target.updated;
             record.target.updated = true;
-            if (this.active?.id === record.target.id && !["pdf", "video"].includes(record.target.kind)) {
+            if (visible() && !["pdf", "video", "office"].includes(record.target.kind)) {
               await this.prepare(record);
               for (const path of record.grant.dependencies.keys()) record.grant.dependencies.set(path, await signature(path));
               await this.load(record);
@@ -605,6 +862,7 @@ export class PreviewManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.dock();this.positions.clear();
     this.contextInputs.clear();
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.hide();

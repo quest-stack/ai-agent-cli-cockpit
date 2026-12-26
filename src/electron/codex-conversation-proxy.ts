@@ -22,6 +22,7 @@ export class CodexConversationProxy {
   private readonly clients = new Set<Duplex>();
   private readonly children = new Set<ChildProcessWithoutNullStreams>();
   private disposed = false;
+  private cancelStartup?: () => void;
   readonly ready: Promise<string>;
 
   constructor(private readonly onConversation: (id: string) => void, environment: typeof process.env = process.env) {
@@ -61,19 +62,44 @@ export class CodexConversationProxy {
       socket.on("data", (chunk: Buffer) => observer.client.push(chunk));
       child.stdout.on("data", (chunk: Buffer) => observer.server.push(chunk));
       socket.pipe(child.stdin); child.stdout.pipe(socket); child.stderr.resume();
+      let reap: ReturnType<typeof setTimeout> | undefined;
       const close = (): void => {
         if (!this.clients.delete(socket)) return;
-        child.stdin.end(); socket.destroy();
+        socket.unpipe(child.stdin);
+        child.stdout.unpipe(socket);
+        child.stdout.resume();
+        child.stdin.end();
+        socket.destroy();
+        // Give only this disconnected relay time to exit on EOF. Never
+        // signal the shared daemon, another pane or a browser process.
+        if (this.children.has(child) && child.pid !== undefined) {
+          reap = setTimeout(() => {
+            if (this.children.has(child) && !child.killed) child.kill();
+          }, 3000);
+          reap.unref();
+        }
       };
       socket.on("close", close);
       socket.on("error", close);
       child.stdin.on("error", close);
       child.on("error", close);
-      child.on("exit", () => { this.children.delete(child); close(); });
+      const finished = (): void => {
+        clearTimeout(reap);
+        this.children.delete(child);
+        close();
+      };
+      child.once("exit", finished);
+      child.once("close", finished);
     });
     this.ready = new Promise((resolve, reject) => {
+      this.cancelStartup = () => reject(new Error("Codex pane closed before startup."));
       this.server.once("error", reject);
       this.server.listen(0, "127.0.0.1", () => {
+        this.cancelStartup = undefined;
+        if (this.disposed) {
+          this.server.close();
+          return;
+        }
         const address = this.server.address();
         if (address && typeof address !== "string") resolve(`ws://127.0.0.1:${address.port}`);
         else reject(new Error("Codex observation endpoint unavailable."));
@@ -82,11 +108,17 @@ export class CodexConversationProxy {
     void this.ready.catch(() => undefined);
   }
 
+  get relayPids(): number[] {
+    return [...this.children].flatMap(child => child.pid ? [child.pid] : []);
+  }
+
   get environment(): Record<string, string> { return { [CODEX_OBSERVER_TOKEN_ENV]: this.token }; }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelStartup?.();
+    this.cancelStartup = undefined;
     for (const socket of this.clients) socket.destroy();
     for (const child of this.children) { child.stdin.end(); child.kill(); }
     this.clients.clear(); this.children.clear(); this.server.close();

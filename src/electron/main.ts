@@ -37,6 +37,8 @@ import {
 import { isNewerVersion } from "../shared/version-compare";
 import { getUpdateForEdition } from "../shared/update-edition";
 
+import { detectClis } from "./shell-launch";
+import { inspectChanges, inspectProcesses } from "./desk-report";
 import { DiagnosticLogger } from "./diagnostic-log";
 import { scanProjects } from "./project-scanner";
 import { PtyManager } from "./pty-manager";
@@ -318,6 +320,8 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event);
     const workspace = sessionStore.snapshot;
     return {
+      recovered: sessionStore.recovered,
+      interrupted: sessionStore.interrupted,
       projects: await scanProjects(workspace.settings, workspace.recent),
       workspace,
     };
@@ -347,8 +351,15 @@ function registerIpcHandlers(): void {
         `cockpit-paste-${Date.now()}.png`,
       );
       await writeFile(imagePath, image.toPNG());
+      let thumbnail:string|undefined;
+      try {
+        const {width,height}=image.getSize();
+        const scale=Math.min(1,144/width,96/height);
+        const small=image.resize({width:Math.max(1,Math.round(width*scale)),height:Math.max(1,Math.round(height*scale))}).toPNG();
+        if(small.length<80000) thumbnail="data:image/png;base64,"+small.toString("base64");
+      } catch { /* Pasting must still work without a thumbnail. */ }
       return {
-        kind: "image",
+        kind: "image",thumbnail,
         text: formatClipboardImagePath(imagePath, process.platform),
       };
     },
@@ -416,11 +427,24 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle(IPC_CHANNELS.ptyKill, (event, payload: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.inspectDesk, async (event, kind: unknown, id: unknown) => {
+    assertTrustedSender(event);
+    if (kind==="cli") return {tools:await detectClis()};
+    if (kind === "processes") return inspectProcesses(ptyManager.processRoots());
+    const cwd = ptyManager.directory(sessionIdSchema.parse(id));
+    if (!cwd || (kind !== "changes" && kind !== "diff")) throw new Error("No running session.");
+    return inspectChanges(cwd, kind === "diff");
+  });
+
+  ipcMain.handle(IPC_CHANNELS.ptyKill, (event, payload: unknown, idleConversationId?:unknown) => {
     assertTrustedSender(event);
     const parsed = sessionIdSchema.safeParse(payload);
     if (!parsed.success) {
       throw new Error("Invalid session id.");
+    }
+    if (idleConversationId!==undefined) {
+      if (typeof idleConversationId!=="string" || !idleConversationId) throw new Error("Invalid conversation.");
+      return ptyManager.pauseIdle(parsed.data,idleConversationId);
     }
     return ptyManager.kill(parsed.data);
   });
@@ -436,18 +460,26 @@ function registerIpcHandlers(): void {
       return;
     }
 
-    new Notification({
-      body: t("CLIが入力または承認を待っています。"),
+    const notification = new Notification({
+      body: parsed.data.idle ? t("作業中の端末が待機に戻りました。") : t("CLIが入力または承認を待っています。"),
       silent: false,
       title: parsed.data.title,
-    }).show();
+    });
+    notification.once("click", () => {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== event.sender || quitInProgress) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      sendToRenderer(IPC_CHANNELS.notificationSelect, parsed.data.sessionId);
+    });
+    notification.show();
   });
 
   ipcMain.on(IPC_CHANNELS.ptyWrite, (event, payload: unknown) => {
     assertTrustedSender(event);
     const parsed = ptyWriteRequestSchema.safeParse(payload);
     if (parsed.success) {
-      ptyManager.write(parsed.data.sessionId, parsed.data.data);
+      if (!ptyManager.write(parsed.data.sessionId, parsed.data.data)) return;
       const tab = sessionStore.snapshot.tabs.find((item) => collectPanes(item.root).some((pane) => pane.sessionId === parsed.data.sessionId));
       if (tab) previewManager.handleInput(tab.id, parsed.data.sessionId, parsed.data.data);
     }
@@ -592,12 +624,16 @@ app.whenReady().then(async () => {
   registerProcessGoneHandlers();
 
   sessionStore = new SessionStore(userDataDirectory);
-  await sessionStore.load();
+  await sessionStore.load(app.getVersion());
+  await sessionStore.beginRun();
   previewManager = new PreviewManager(userDataDirectory, (snapshot) => sendToRenderer(IPC_CHANNELS.previewChanged, snapshot), (tabId, sessionId) => {
     const workspace = sessionStore.snapshot;
     const tab = workspace.tabs.find((item) => item.id === tabId);
     if (!tab || !collectPanes(tab.root).some((pane) => pane.sessionId === sessionId)) return undefined;
     return workspace.sessions.find((item) => item.id === sessionId)?.cwd;
+  }, sessionId=>{
+    const conversation=sessionStore.snapshot.sessions.find(item=>item.id===sessionId)?.conversation;
+    return conversation?.cli==="claude"?conversation.id:undefined;
   });
   await previewManager.initialize(sessionStore.snapshot.tabs.map(tab => tab.id));
 
@@ -665,7 +701,7 @@ app.on("before-quit", (event) => {
     updateCheckTimer = undefined;
   }
   previewManager?.dispose();
-  void Promise.allSettled([ptyManager?.killAll(), sessionStore?.flush()]).then(() => {
+  void Promise.allSettled([ptyManager?.killAll(), sessionStore?.endRun(), diagnosticLogger?.flush()]).then(() => {
     quitFlushed = true;
     app.quit();
   });

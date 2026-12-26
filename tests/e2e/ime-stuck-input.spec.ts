@@ -37,6 +37,7 @@ async function dispatchComposingKey(
 
 async function setEnterInsertsNewline(page: Page): Promise<void> {
   await page.getByRole("button", { name: "設定" }).click();
+  await page.getByTestId("settings-keys").click();
   const toggle = page.getByLabel(/Enter/u);
   if (!(await toggle.isChecked())) {
     await toggle.check();

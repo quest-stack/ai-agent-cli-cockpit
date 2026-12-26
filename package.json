@@ -1,6 +1,6 @@
 {
   "name": "ai-agent-cli-cockpit",
-  "version": "0.2.17",
+  "version": "0.3.0",
   "private": true,
   "description": "A local-only multi-terminal cockpit for Claude Code and Codex CLI.",
   "author": "QUEST LLC",
@@ -72,7 +72,14 @@
     "files": [
       "dist/**/*",
       "!dist/**/*.map",
+      "!dist/editions/**/*",
       "node_modules/**/*",
+      "!node_modules/{@xterm,lucide-react,react,react-dom,scheduler,node-addon-api}/**/*",
+      "!node_modules/zod/{src,v3,mini,v4-mini}/**/*",
+      "!node_modules/zod/**/*.{js,ts,cts}",
+      "!node_modules/node-pty/{src,deps,third_party,build,scripts,typings}/**/*",
+      "!node_modules/node-pty/lib/**/*.{test.js,map}",
+      "!node_modules/node-pty/prebuilds/!(win32-${arch})/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -91,6 +98,7 @@
     ],
     "npmRebuild": false,
     "win": {
+      "electronLanguages": ["ja", "en-US", "en-GB"],
       "icon": "build/icon.ico",
       "target": [
         {

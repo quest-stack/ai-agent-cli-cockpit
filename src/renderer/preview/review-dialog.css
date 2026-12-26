@@ -1,0 +1,25 @@
+.review-editor{width:min(1360px,96vw);height:min(910px,94vh);max-width:98vw;max-height:96vh;padding:0;border:1px solid #384959;border-radius:14px;background:#10151b;color:#eef3f8;font-size:14px;overflow:auto}
+.review-editor[open]{display:grid;grid-template-rows:auto minmax(0,1fr)}
+.review-editor::backdrop{background:#04070ad9}
+.review-editor header,.review-tools,.review-editor button,.review-comments label{display:flex;align-items:center;gap:9px}
+.review-editor header{padding:11px 16px;border-bottom:1px solid #2d3a47;min-width:0}
+.review-editor header span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#b7c7d6}
+.review-panes{display:grid;grid-template-columns:minmax(0,1fr) 315px;min-height:0}
+.review-stage{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;background:#090d12;padding:14px;min-width:0;min-height:0}
+.review-sheet{display:grid;place-items:center;grid-template: minmax(0,1fr) / minmax(0,1fr);min-height:0}
+.review-sheet canvas{display:block;max-height:100%;max-width:100%;touch-action:none;cursor:crosshair;background:#151a20}
+.review-tools{flex-wrap:wrap}
+.review-editor button,.review-editor input,.review-editor textarea,.review-editor select{border:1px solid #3b4856;border-radius:6px;background:#19212c;color:#e7eef6;padding:8px 10px;min-width:0;font:inherit}
+.review-editor button{justify-content:center;cursor:pointer}
+.review-editor button:disabled{opacity:.46;cursor:default}
+.review-editor button[aria-pressed=true],.review-editor button:enabled:hover{background:#213e5a;border-color:#6dace1}
+.review-side{display:flex;flex-direction:column;gap:12px;overflow:auto;padding:16px;min-width:0}
+.review-side>label{display:grid;gap:7px;min-width:0}
+.review-comments{display:grid;gap:8px}
+.review-comments input{flex:1}
+.review-comments b{background:#ca1e39;border-radius:50%;text-align:center;width:23px;line-height:23px}
+.review-editor textarea{resize:vertical;min-height:88px}
+.review-editor small{line-height:1.65;color:#acbccc}
+.review-editor p{margin:0;color:#ffbf76}
+.review-editor .review-submit:enabled{background:#ffc270;color:#251509;font-weight:700}
+@media(max-width:780px){.review-panes{grid-template-columns:100%;grid-template-rows:52% 48%}.review-stage{padding:8px;gap:5px}.review-tools{gap:4px}.review-editor button{padding:6px;font-size:12px}.review-editor header{font-size:12px}.review-side{gap:8px;padding:10px}}

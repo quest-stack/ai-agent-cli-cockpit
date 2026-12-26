@@ -82,7 +82,7 @@ const test = base.extend<{ cockpit: NativeFixture }>({ cockpit: async ({}, provi
         await page.getByRole("button", { name: "プレビュー対象を追加", exact: true }).click();
         await page.getByLabel("localhostのURLまたはファイルパス").fill(source);
         await page.getByRole("button", { name: "プレビューを開く", exact: true }).click();
-        await expect(page.getByRole("dialog", { name: "ファイル・URLを追加" })).toHaveCount(0);
+        await expect(page.getByRole("dialog", { name: "ファイル・URLを追加" })).toHaveCount(0,{timeout:/\.(xlsx|docx|pptx)$/iu.test(source)?65000:8000});
         const item = (await snapshot()).targets.find((target) => target.source === source || target.source.replaceAll("\\", "/") === source.replaceAll("\\", "/"));
         if (!item) throw new Error("No added preview target");
         return item.id;
@@ -103,6 +103,68 @@ const test = base.extend<{ cockpit: NativeFixture }>({ cockpit: async ({}, provi
 async function guestText(cockpit: NativeFixture, id: string): Promise<string> {
   try { return String(await cockpit.guest(id, "document.body.innerText")); } catch { return ""; }
 }
+
+test("detached reader keeps its content and reopens at the saved position",async({cockpit})=>{
+  const {app,page,directory}=cockpit;
+  await app.evaluate(({BaseWindow})=>{BaseWindow.prototype.show=function(){ this.setOpacity(0);this.setSkipTaskbar(true); };});
+  const file=join(directory,"position.md");
+  await writeFile(file,"# Position\n\n"+"line\n\n".repeat(200));
+  const id=await cockpit.add(file);
+  await expect.poll(()=>guestText(cockpit,id)).toContain("Position");
+  await cockpit.guest(id,"window.scrollTo(0,320);window.persistMarker=12");
+  await page.getByRole("button",{name:"別ウィンドウで表示",exact:true}).click();
+  await expect.poll(async()=>(await cockpit.snapshot()).targets[0]?.detached).toBe(true);
+  expect(await cockpit.guest(id,"window.persistMarker")).toBe(12);
+  await page.getByTestId("preview-surface").getByRole("button").click();
+  await expect.poll(async()=>(await cockpit.snapshot()).targets[0]?.detached).toBeUndefined();
+  expect(await cockpit.guest(id,"window.persistMarker")).toBe(12);
+  await cockpit.guest(id,"window.scrollTo(0,320)");
+  await page.getByRole("button",{name:"position.mdを閉じる"}).click();
+  await expect.poll(async()=>(await cockpit.snapshot()).targets.length).toBe(0);
+  const again=await cockpit.add(file);
+  await expect.poll(()=>guestText(cockpit,again)).toContain("Position");
+  await expect.poll(()=>cockpit.guest(again,"scrollY")).toBe(320);
+});
+
+test("detached document follows saves while another preview is selected",async({cockpit})=>{
+  const {app,page,directory}=cockpit;
+  await app.evaluate(({BaseWindow})=>{BaseWindow.prototype.show=function(){ this.setOpacity(0);this.setSkipTaskbar(true); };});
+  const file=join(directory,"detached.md"), other=join(directory,"second.md");
+  await writeFile(file,"# Original");
+  await writeFile(other,"# Other");
+  const id=await cockpit.add(file);
+  await expect.poll(()=>guestText(cockpit,id)).toContain("Original");
+  await page.getByRole("button",{name:"別ウィンドウで表示",exact:true}).click();
+  await expect.poll(async()=>(await cockpit.snapshot()).targets[0]?.detached).toBe(true);
+  const second=await cockpit.add(other);
+  await expect.poll(()=>guestText(cockpit,second)).toContain("Other");
+  await writeFile(file,"# Updated content");
+  await expect.poll(()=>guestText(cockpit,id),{timeout:12000}).toContain("Updated content");
+  await expect.poll(()=>guestText(cockpit,second)).toContain("Other");
+});
+
+test("hidden static readers release memory and restore position without discarding form input", async ({cockpit})=>{
+  test.setTimeout(90000);
+  const web = await fullPageFixture(cockpit);
+  await cockpit.guest(web,"document.getElementById('draft').value='still here'");
+  const ids:string[]=[];
+  for(let i=0;i<5;i++){
+    const file=join(cockpit.directory,"reader-"+i+".md");
+    await writeFile(file,"# Reader "+i+"\n\n"+"Line\n\n".repeat(200));
+    const id=await cockpit.add(file);
+    ids.push(id);
+    await expect.poll(()=>guestText(cockpit,id)).toContain("Reader "+i);
+    if(!i) await cockpit.guest(id,"window.scrollTo(0,320)");
+  }
+  const live=()=>cockpit.app.evaluate(({webContents},keys)=>keys.filter(id=>
+    webContents.getAllWebContents().some(c=>c.getURL().includes(id))),ids);
+  await expect.poll(live,{timeout:12000}).toEqual(ids.slice(-3));
+  expect(await cockpit.guest(web,"document.getElementById('draft').value")).toBe("still here");
+  await cockpit.page.getByRole("tab",{name:"reader-0.md",exact:true}).click();
+  await expect.poll(()=>guestText(cockpit,ids[0])).toContain("Reader 0");
+  await expect.poll(()=>cockpit.guest(ids[0],"window.scrollY")).toBe(320);
+  expect((await cockpit.snapshot()).targets).toHaveLength(6);
+});
 
 async function screenshotSink(cockpit: NativeFixture, filePath?: string, canceled = false) {
   return cockpit.app.evaluateHandle(({ clipboard, dialog }, input) => {
@@ -458,6 +520,8 @@ test("visual comparison keeps the saved appearance and highlights changes withou
   await expect(dialog.getByAltText("変更前のプレビュー")).toBeVisible();
   await expect(dialog.getByAltText("変更後のプレビュー")).toBeVisible();
   await expect.poll(() => dialog.getByTestId("visual-diff-region").count()).toBeGreaterThan(0);
+  await dialog.getByRole("button",{name:"次の差分"}).click();
+  await expect(dialog.locator(".visual-diff-region[data-current]")).toHaveCount(2);
   const images = await dialog.locator("img").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("src")));
   expect(images[0] === images[1]).toBe(false);
   await dialog.screenshot({ path: testInfo.outputPath("visual-comparison-desktop.png") });
@@ -783,6 +847,15 @@ test("reported Claude image delivery opens the original image without deploying"
   await expect.poll(() => cockpit.page.evaluate(async id => (await window.cockpit!.getBootstrap()).workspace.sessions.some(session => session.id === id), sessionId)).toBe(true);
   const source = `~\\${relativePath(homedir(), file!).replaceAll("/", "\\")}`;
   await cockpit.app.evaluate(({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data", payload), { sessionId, data: `› [image] ${source} (258.1KB)\r\n` });
+  const relative=relativePath(directory!,file!);
+  if(relative.startsWith("..") || relative.includes(":")){
+    const choice=cockpit.page.getByRole("button",{name:/作業フォルダ外のファイルを開く/u});
+    await expect(terminal.locator(".xterm-rows")).toContainText(basename(file!));
+    await cockpit.page.getByRole("button",{name:"画面の資料を開く"}).click();
+    await expect(choice).toContainText(file!);
+    expect((await cockpit.snapshot()).targets).toEqual([]);
+    await choice.click();
+  }
   await expect(cockpit.page.getByRole("tab", { name: basename(file!), exact: true })).toHaveAttribute("aria-selected", "true");
   const target = (await cockpit.snapshot()).targets.find(target => target.name === basename(file!))!;
   const size = await cockpit.app.evaluate(({ nativeImage }, file) => nativeImage.createFromPath(file).getSize(), file!);
@@ -833,7 +906,13 @@ test("generated PDF and image output follow automatically while manual selection
   await cockpit.page.getByTestId("preview-toggle").click();
   await expect(cockpit.page.getByRole("button", { name: "first.svg", exact: true })).toBeVisible();
   expect((await cockpit.snapshot()).targets).toEqual([]);
+  // A user choosing a document keeps control until they dismiss the picker.
+  const picker=cockpit.page.getByRole("dialog",{name:"ファイル・URLを追加"});
+  await expect(picker).toBeVisible();
   await send("Created result.md\r\n");
+  await expect(cockpit.page.getByTestId("preview-candidates")).toContainText("3");
+  expect((await cockpit.snapshot()).targets).toEqual([]);
+  await picker.getByRole("button",{name:"閉じる",exact:true}).click();
   await expect(cockpit.page.getByRole("tab", { name: "result.md", exact: true })).toHaveAttribute("aria-selected", "true");
   await send("Created first.svg\r\n");
   await expect(cockpit.page.getByRole("tab", { name: "first.svg", exact: true })).toHaveAttribute("aria-selected", "true");
@@ -991,7 +1070,7 @@ test("relative artifacts automatically open from each CLI directory and never re
   }
 });
 
-test("project context output is skipped so the first generated artifact opens instead", async ({ cockpit }) => {
+test("project context output is skipped so the first generated artifact opens instead", async ({ cockpit },info) => {
   await cockpit.app.evaluate(({ ipcMain }) => {
     ipcMain.removeHandler("cockpit:pty-spawn");
     ipcMain.handle("cockpit:pty-spawn", (_event, request: SpawnSessionRequest) => ({ session: { ...request, status: "idle", startedAt: Date.now(), shouldRestore: true } }));
@@ -999,6 +1078,7 @@ test("project context output is skipped so the first generated artifact opens in
   const root = join(cockpit.directory, "project");
   await mkdir(join(root, "output"), { recursive: true });
   for (const name of ["AGENTS.md", "Claude.md", "DESIGN.md", "README.md", "SKILL.md"]) await writeFile(join(root, name), "# Project instructions");
+  await writeFile(join(root, "notes.txt"), "Read <b>literally</b>");
   await writeFile(join(root, "output", "result.html"), "<h1>Generated result</h1>");
   const launcher = cockpit.page.getByTestId("launcher");
   await launcher.getByRole("combobox", { name: "プロジェクト" }).fill(root);
@@ -1014,6 +1094,20 @@ test("project context output is skipped so the first generated artifact opens in
   await expect(active.getByRole("tab", { name: "result.html", exact: true })).toBeVisible();
   const snapshot = await cockpit.snapshot();
   expect(snapshot.targets.map((target) => target.source)).toEqual([join(root, "output", "result.html")]);
+  await active.getByTestId("preview-toggle").click();
+  await cockpit.app.evaluate(({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data", payload), {
+    sessionId, data: "Reading notes.txt\r\n",
+  });
+  await expect(active.getByTestId("preview-candidates")).toContainText("6");
+  await expect(active.getByTestId("preview-toggle")).toHaveAttribute("aria-expanded","false");
+  await active.getByTestId("preview-candidates").click();
+  const chooser=active.locator(".preview-chooser");
+  await expect(chooser.getByText("README.md",{exact:true})).toBeVisible();
+  await cockpit.page.screenshot({path:info.outputPath("candidates.png")});
+  await chooser.getByText("notes.txt",{exact:true}).click();
+  await expect(active.getByRole("tab",{name:"notes.txt",exact:true})).toHaveAttribute("aria-selected","true");
+  const note=(await cockpit.snapshot()).targets.find(item=>item.name==="notes.txt")!;
+  await expect.poll(()=>guestText(cockpit,note.id)).toContain("Read <b>literally</b>");
 });
 
 test("project context documents remain available through manual preview", async ({ cockpit }) => {
@@ -1024,10 +1118,11 @@ test("project context documents remain available through manual preview", async 
 });
 
 test("submitted context requests select the document and can reopen a dismissed preview", async ({ cockpit }) => {
-  await cockpit.app.evaluate(({ ipcMain }) => {
-    ipcMain.removeHandler("cockpit:pty-spawn");
-    ipcMain.handle("cockpit:pty-spawn", (_event, request: SpawnSessionRequest) => ({ session: { ...request, status: "idle", startedAt: Date.now(), shouldRestore: true } }));
-  });
+  // Rejected PTY writes must not trigger a preview. Use a real isolated shell
+  // with comment-only input so the request is accepted without running a CLI.
+  test.setTimeout(60000);
+  const command=process.platform==="darwin"?"shell":"powershell";
+  const prefix=command==="shell"?": ":"# ";
   const root = join(cockpit.directory, "project"); await mkdir(root, { recursive: true });
   await writeFile(join(root, "AGENTS.md"), "# Requested agent instructions");
   await writeFile(join(root, "DESIGN.md"), "# Requested design review");
@@ -1035,11 +1130,13 @@ test("submitted context requests select the document and can reopen a dismissed 
   const launcher = cockpit.page.getByTestId("launcher");
   await launcher.getByRole("combobox", { name: "プロジェクト" }).fill(root);
   await launcher.getByRole("combobox", { name: "プロジェクト" }).press("Escape");
+  await launcher.getByTestId(`cli-option-${command}`).check();
   await launcher.getByRole("button", { name: /Start Session/u }).click();
   const terminal = cockpit.page.getByTestId(/^terminal-/u).filter({ visible: true }); await expect(terminal).toBeVisible();
   const sessionId = (await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
   await expect.poll(() => cockpit.page.evaluate(async (id) => (await window.cockpit!.getBootstrap()).workspace.sessions.some((session) => session.id === id), sessionId)).toBe(true);
   const active = cockpit.page.locator("[data-active-tab-panel]");
+  await expect.poll(async () => (await readFile(join(cockpit.directory, "diagnostic.log"), "utf8")).includes('"bootstrapWritten":true'),{timeout:20000}).toBe(true);
   const output = (data: string) => cockpit.app.evaluate(({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data", payload), { sessionId, data });
   const input = (data: string) => cockpit.page.evaluate(async (payload) => {
     window.cockpit!.writeSession(payload);
@@ -1049,7 +1146,7 @@ test("submitted context requests select the document and can reopen a dismissed 
   await output("Startup instructions: Please review AGENTS.md\r\nCreated: result.html\r\n");
   await expect(active.getByRole("tab", { name: "result.html", exact: true })).toHaveAttribute("aria-selected", "true");
   const prompt = "AGENTS.mdを確認して";
-  await input(prompt);
+  await input(prefix+prompt);
   await expect(active.getByRole("tab", { name: "result.html", exact: true })).toHaveAttribute("aria-selected", "true");
   await input("\r");
   await expect(active.getByRole("tab", { name: "AGENTS.md", exact: true })).toHaveAttribute("aria-selected", "true");
@@ -1058,13 +1155,13 @@ test("submitted context requests select the document and can reopen a dismissed 
   await writeFile(join(root, "AGENTS.md"), "# Updated agent instructions");
   await expect.poll(() => guestText(cockpit, target.id)).toContain("Updated agent instructions");
   await active.getByRole("button", { name: "プレビューを閉じる", exact: true }).click();
-  await input("AGENTS.mdは開かないで\r");
+  await input(prefix+"AGENTS.mdは開かないで\r");
   await expect(active.getByTestId("preview-toggle")).toHaveAttribute("aria-expanded", "false");
-  await input("AGENTS.mdを治して\r");
+  await input(prefix+"AGENTS.mdを治して\r");
   await expect(active.getByRole("tab", { name: "AGENTS.md", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(active.getByTestId("preview-toggle")).toHaveAttribute("aria-expanded", "true");
   await active.getByRole("button", { name: "プレビューを閉じる", exact: true }).click();
-  await input("Please edit DESIGN.md\r");
+  await input(prefix+"Please edit DESIGN.md\r");
   await expect(active.getByTestId("preview-toggle")).toHaveAttribute("aria-expanded", "true");
   await expect(active.getByRole("tab", { name: "DESIGN.md", exact: true })).toHaveAttribute("aria-selected", "true");
   expect(await readFile(join(cockpit.directory, "diagnostic.log"), "utf8")).not.toContain(prompt);
@@ -1589,6 +1686,53 @@ test("comparison correctness: identical PNG has no pixel differences", async ({ 
   await expect(dialog.getByTestId("visual-diff-region")).toHaveCount(0);
 });
 
+test("image wheel zoom preserves the pointer, fit and ordinary scrolling",async({cockpit})=>{
+  const file=join(cockpit.directory,"zoom.png");
+  await writeFile(file,await pngFixture(cockpit.app));
+  const id=await cockpit.add(file);
+  const read=(script:string)=>cockpit.guest(id,script);
+  await expect.poll(()=>read("document.images[0]?.naturalWidth").catch(()=>0)).toBe(320);
+  const wheel=async(deltaY:number,modified:boolean)=>cockpit.app.evaluate(({webContents},args)=>{
+    const view=webContents.getAllWebContents().find(c=>c.getURL().includes(args.id))!;
+    view.sendInputEvent({type:"mouseWheel",x:110,y:130,deltaX:0,deltaY:args.deltaY,canScroll:true,modifiers:args.modified?["control"]:[]});
+  },{id,deltaY,modified});
+  const width=()=>read("document.images[0].width");
+  await read("document.getElementById('actual').click()");
+  expect(await width()).toBe(320);
+  await wheel(120,true);
+  await expect.poll(width).toBeGreaterThan(320);
+  await wheel(-120,true);
+  await expect.poll(width).toBe(320);
+  await read("for(let i=0;i<10;i++)document.getElementById('in').click();scrollTo(130,145)");
+  const point="(()=>{const r=document.images[0].getBoundingClientRect();return [(110-r.left)/r.width,(130-r.top)/r.height]})()";
+  const before=await read(point) as number[];
+  const enlarged=await width() as number;
+  await wheel(120,true);
+  await expect.poll(width).toBeGreaterThan(enlarged);
+  const after=await read(point) as number[];
+  expect(after[0]).toBeCloseTo(before[0],2);
+  expect(after[1]).toBeCloseTo(before[1],2);
+  const y=await read("scrollY") as number, size=await width();
+  await wheel(-120,false);
+  await expect.poll(()=>read("scrollY")).toBeGreaterThan(y);
+  expect(await width()).toBe(size);
+  await read("document.getElementById('contain').click()");
+  expect(await read("[scrollX,scrollY,document.images[0].dataset.zoom]")).toEqual([0,0,"0"]);
+});
+
+test("image warning clears when the same file comes back",async({cockpit})=>{
+  const file=join(cockpit.directory,"restored.png");
+  await writeFile(file,await pngFixture(cockpit.app));
+  const id=await cockpit.add(file);
+  await expect.poll(()=>cockpit.guest(id,"document.images[0]?.naturalWidth").catch(()=>0)).toBe(320);
+  const warning=cockpit.page.locator(".preview-native-error");
+  await rename(file,file+".away");
+  try {await expect(warning).toBeVisible();}
+  finally {await rename(file+".away",file);}
+  await expect(warning).toHaveCount(0);
+  await expect(cockpit.page.getByRole("button",{name:"基準を保存",exact:true})).toBeEnabled();
+});
+
 test("image comparison ignores changes to viewer controls and restores them after capture", async ({ cockpit }) => {
   const file = join(cockpit.directory, "viewer-controls.png"); await writeFile(file, await pngFixture(cockpit.app));
   const id = await cockpit.add(file);
@@ -1844,4 +1988,771 @@ for (const superseded of ["completed", "failed"] as const) test(`comparison read
     if (first && !first.writableEnded && !first.destroyed) first.end("<h1>Release pending fixture</h1>");
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("find, pin and reopen a recent local document",async({cockpit})=>{
+  const file=join(cockpit.directory,"notes.md");
+  await writeFile(file,"# Note\n\n"+"Sample\n\n".repeat(180)+"UniqueNeedle");
+  const id=await cockpit.add(file);
+  await expect.poll(()=>guestText(cockpit,id)).toContain("UniqueNeedle");
+  const page=cockpit.page;
+  await expect(page.getByRole("button",{name:"パスまたはURLをコピー"})).toBeVisible();
+  const pin=page.getByRole("button",{name:"自動切り替えを止める"});
+  await pin.click();
+  await expect(pin).toHaveAttribute("aria-pressed","true");
+  await page.getByRole("button",{name:"資料内を検索"}).click();
+  const find=page.getByRole("textbox",{name:"資料内を検索"});
+  await find.fill("UniqueNeedle");
+  await find.press("Enter");
+  await expect.poll(()=>cockpit.guest(id,"window.scrollY")).toBeGreaterThan(100);
+  await find.press("Escape");
+  await page.getByRole("button",{name:"notes.mdを閉じる"}).click();
+  await page.getByRole("button",{name:"プレビュー対象を追加"}).click();
+  await page.getByRole("button",{name:"notes.md",exact:true}).click();
+  await expect(page.getByRole("tab",{name:"notes.md"})).toBeVisible();
+});
+
+test("artifact library and cross-tab pin reuse the source view",async({cockpit},info)=>{
+  test.setTimeout(100000);
+  const {page,app}=cockpit;
+  await page.locator('[data-tour-target="settings"]').click();
+  await page.getByTestId("ui-modern").click();
+  await page.keyboard.press("Escape");
+  const file=join(cockpit.directory,"result.md");
+  await writeFile(file,"# CrossTabFixture");
+  const id=await cockpit.add(file);
+  await expect.poll(()=>guestText(cockpit,id)).toContain("CrossTabFixture");
+  await page.getByRole("button",{name:"ほかのタブでも表示"}).click();
+  await page.keyboard.press("Control+Shift+t");
+  const active=page.locator("[data-active-tab-panel]");
+  await expect(active.getByTestId("shared-surface")).toBeVisible();
+  await expect.poll(()=>app.evaluate(({BrowserWindow},source)=>BrowserWindow.getAllWindows()[0].contentView.children.some(v=>
+    "webContents" in v && (v as Electron.WebContentsView).webContents.getURL().includes(source)),id)).toBe(true);
+  await active.getByRole("button",{name:"プレビューを閉じる"}).click();
+  await active.getByTestId("artifacts-open").click();
+  const keep=active.getByLabel("開いた資料の履歴をこのPCに残す");
+  await expect(keep).not.toBeChecked();
+  await keep.check();
+  await active.getByLabel("資料名・パス・作業名").fill("result.md");
+  await expect(active.locator(".artifact-list button")).toHaveCount(1);
+  await page.screenshot({path:info.outputPath("artifacts.png")});
+  await active.locator(".artifact-list button").click();
+  await expect(active.locator(".preview-location code")).toContainText("result.md");
+  await expect(active.locator(".artifact-list")).toHaveCount(0);
+  await expect.poll(()=>page.evaluate(()=>window.localStorage.getItem("cockpit.preview.visits.v1"))).toContain("result.md");
+  await active.getByTestId("artifacts-open").click();
+  await active.getByText(/資料の履歴/u).filter({hasNotText:"このPC"}).first().click();
+  await expect(active.locator(".artifact-list details button")).toContainText("result.md");
+  await keep.uncheck();
+  expect(await page.evaluate(()=>window.localStorage.getItem("cockpit.preview.visits.v1"))).toBeNull();
+});
+
+test("on demand desktop and phone snapshots restore the original size",async({cockpit})=>{
+  test.setTimeout(75000);
+  const {page}=cockpit;
+  await page.locator('[data-tour-target="settings"]').click();
+  await page.getByTestId("ui-modern").click();
+  await page.keyboard.press("Escape");
+  await cockpit.add(cockpit.url);
+  const button=page.getByRole("button",{name:"PCとスマホを比較"});
+  await expect(button).toBeEnabled({timeout:15000});
+  await button.click();
+  const dialog=page.getByTestId("visual-comparison");
+  await expect(dialog).toBeVisible({timeout:15000});
+  await expect(dialog).toContainText("1440 × 900");
+  await expect(dialog).toContainText("390 × 844");
+  await dialog.getByRole("button",{name:"比較を閉じる"}).click();
+  await expect(page.getByRole("button",{name:"自動",exact:true})).toHaveAttribute("aria-pressed","true");
+});
+
+test("PDF search jumps to the page containing the match",async({cockpit})=>{
+  const path=join(cockpit.directory,"search.pdf");
+  await writeFile(path,pdfFixture("FirstPage","NeedleOnSecondPage"));
+  await cockpit.add(path);
+  const current=()=>cockpit.app.evaluate(async({webContents})=>{
+    const contents=webContents.getAllWebContents().find(wc=>wc.getURL().includes(".pdf"));
+    const frame=contents?.mainFrame.framesInSubtree.find(f=>f.url.startsWith("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/"));
+    return frame?.executeJavaScript("document.querySelector('pdf-viewer')?.shadowRoot?.querySelector('viewer-toolbar')?.pageNo");
+  });
+  await expect.poll(current).toBe(1);
+  await cockpit.page.getByRole("button",{name:"資料内を検索"}).click();
+  const field=cockpit.page.getByRole("textbox",{name:"資料内を検索"});
+  await field.fill("NeedleOnSecondPage");
+  await field.press("Enter");
+  await expect.poll(current).toBe(2);
+  await cockpit.page.getByRole("button",{name:"search.pdfを閉じる"}).click();
+  await expect.poll(async()=>(await cockpit.snapshot()).targets.length).toBe(0);
+  await cockpit.add(path);
+  await expect.poll(current,{timeout:15000}).toBe(2);
+});
+
+test("review markup attaches only to an explicitly selected draft without sending",async({cockpit},info)=>{
+  test.setTimeout(90000);
+  const {page,app,directory}=cockpit;
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  await expect(page.getByTestId(/^terminal-/u)).toBeVisible();
+  const file=join(directory,"提案.png");
+  const original=await pngFixture(app);
+  await writeFile(file,original);
+  await cockpit.add(file);
+  await page.getByTestId("review-open").click();
+  const editor=page.getByRole("dialog",{name:"赤入れ・修正依頼"});
+  const canvas=editor.locator("canvas");
+  await expect(canvas).toBeVisible();
+  const box=(await canvas.boundingBox())!;
+  await page.mouse.move(box.x+box.width*.25,box.y+box.height*.3);
+  await page.mouse.down();
+  await page.mouse.move(box.x+box.width*.7,box.y+box.height*.65,{steps:5});
+  await page.mouse.up();
+  await editor.getByLabel("指摘 1").fill("余白を広げる");
+  await editor.getByRole("button",{name:"矢印"}).click();
+  await canvas.click();
+  await expect(editor.getByLabel("指摘 2")).toBeVisible();
+  await editor.getByRole("button",{name:"元に戻す"}).click();
+  await expect(editor.getByLabel("指摘 2")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await editor.getByRole("button",{name:"編集に戻る"}).click();
+  await editor.screenshot({path:info.outputPath("review.png")});
+  await editor.getByRole("button",{name:"端末に貼り付ける"}).click();
+  await expect(editor.getByRole("alert")).toBeVisible();
+  await editor.getByRole("button",{name:"下書きに追記"}).click();
+  const draft=page.getByTestId("desk").locator(".session-draft");
+  await expect(draft).toHaveValue(/1\. 余白を広げる/u);
+  const text=await draft.inputValue();
+  expect(text).toContain(file);
+  const imagePath=JSON.parse(text.split("確認用画像 ")[1].split("\n")[0]) as string;
+  const image=await readFile(imagePath);
+  expect(image.subarray(1,4).toString()).toBe("PNG");
+  expect((await readFile(file)).equals(original)).toBe(true);
+  await page.keyboard.press("Escape");
+  await page.getByTestId("review-open").click();
+  await editor.getByLabel("全体への指示").fill("本文を修正");
+  await editor.getByRole("button",{name:"下書きに追記"}).click();
+  await expect(draft).toHaveValue(/余白を広げる[\s\S]+本文を修正/u);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button",{name:"指摘と見比べる"}).click();
+  await expect(page.getByTestId("visual-comparison")).toBeVisible();
+  await page.getByLabel("本文を修正").check();
+  await page.getByRole("button",{name:"比較を閉じる"}).click();
+
+  const sessionId=(await page.getByTestId(/^terminal-/u).getAttribute("data-testid"))!.slice("terminal-".length);
+  await app.evaluate(({ipcMain,BrowserWindow},sessionId)=>{
+    const writes:{sessionId:string;data:string}[]=[];
+    ipcMain.removeAllListeners("cockpit:pty-write");
+    ipcMain.on("cockpit:pty-write",(_ev,data)=>writes.push(data));
+    Reflect.set(ipcMain,"testReviewWrites",writes);
+    BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",{sessionId,
+      data:"\x1b[?2004h\x1b[2J\x1b[999;1H❯ \r\nReady\r\n",bootstrapWritten:true});
+  },sessionId);
+  const html=join(directory,"お見積書.html");
+  await writeFile(html,`<!doctype html><meta charset="utf-8"><style>body{margin:0;padding:8%;font:16px/1.75 "Yu Gothic UI";color:#12334a;background:#faf9f5}b{color:#296963;font-size:13px}h1{font-size:30px;font-weight:500;margin-top:9px}p{padding:13px 0;display:flex;justify-content:space-between;border-bottom:1px solid #adc1be}strong{display:block;padding:20px;background:#154b46;color:white}small{display:block;margin-top:25px}</style><b>見積書 &nbsp;/&nbsp; 2026年度</b><h1>ウェブサイト運用費</h1><p>サイト保守 &nbsp;12か月<span>120,000 円</span></p><p>月次レポート<span>55,000 円</span></p><strong>初年度合計 &emsp; 175,000 円</strong><small>※ 月次レポートは公開翌月から開始します。</small>`);
+  await cockpit.add(html);
+  await page.getByTestId("review-open").click();
+  await expect(canvas).toBeVisible();
+  const b=(await canvas.boundingBox())!;
+  await page.mouse.move(b.x+b.width*.06,b.y+b.height*.46);
+  await page.mouse.down();
+  await page.mouse.move(b.x+b.width*.94,b.y+b.height*.59,{steps:4});
+  await page.mouse.up();
+  await editor.getByLabel("指摘 1").fill("月額と11か月分の内訳を追記");
+  await editor.getByLabel("全体への指示").fill("合計金額は変更せず、初年度の費用だと分かるようにしてください。");
+  await editor.screenshot({path:info.outputPath("estimate.png")});
+  await editor.getByRole("button",{name:"端末に貼り付ける"}).click();
+  await expect(editor).toHaveCount(0);
+  const writes=await app.evaluate(({ipcMain})=>Reflect.get(ipcMain,"testReviewWrites") as {sessionId:string;data:string}[]);
+  const paste=writes.filter(item=>item.data.includes("内訳を追記"));
+  expect(paste).toHaveLength(1);
+  expect(paste[0].sessionId).toBe(sessionId);
+  expect(paste[0].data.endsWith("\x1b[201~")).toBe(true);
+  expect(writes.some(item=>item.data==="\r")).toBe(false);
+});
+
+test("Office desktop saves edits only to new copies and reopens them",async({cockpit})=>{
+  test.skip(process.platform!=="win32" || !process.env.COCKPIT_EDIT_FIXTURES,"Requires trusted manual edit fixtures");
+  test.setTimeout(240000);
+  const {app,page}=cockpit;
+  for(const [ext,selector,change,expected] of [
+    ["xlsx","td[data-ref=B1]","6000","66000"],
+    ["docx","article [data-edit]","新見出し","新見出し"],
+    ["pptx","pre [data-edit]","新提案","新提案"]
+  ]){
+    const file=join(cockpit.directory,"確認."+ext),copy=join(cockpit.directory,"edited."+ext);
+    const original=await readFile(join(process.env.COCKPIT_EDIT_FIXTURES!,"確認."+ext));
+    await writeFile(file,original);
+    const id=await cockpit.add(file);
+    const read=(script:string)=>cockpit.guest(id,script);
+    await expect.poll(()=>read(`!!document.querySelector('${selector}')`).catch(()=>false),{timeout:15000}).toBe(true);
+    if(ext==="xlsx"){
+      await read("document.querySelector('[data-ref=C3]').dispatchEvent(new MouseEvent('dblclick'))");
+      expect(await read("document.querySelector('dialog').open")).toBe(false);
+    }
+    await read(`document.querySelector('${selector}').dispatchEvent(new MouseEvent('dblclick'));document.querySelector('dialog input').value='${change}';document.querySelector('dialog button').click()`);
+    expect(await read("window.getOfficeChanges().length")).toBe(1);
+    if(ext==="docx"){
+      await app.evaluate(({dialog},target)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:target})},file);
+      await page.getByRole("button",{name:"編集したコピーを保存"}).click();
+      await expect(page.getByText(/^コピーを保存できません/u)).toBeVisible({timeout:65000});
+      expect((await readFile(file)).equals(original)).toBe(true);
+      expect(await read("window.getOfficeChanges().length")).toBe(1);
+    }
+    await app.evaluate(({dialog},target)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:target})},copy);
+    await page.getByRole("button",{name:"編集したコピーを保存"}).click();
+    await expect.poll(()=>read("document.querySelector('footer').textContent"),{timeout:65000}).toBe("保存しました");
+    expect((await readFile(file)).equals(original)).toBe(true);
+    const next=await cockpit.add(copy);
+    const check=ext==="xlsx"?"document.querySelector('[data-ref=C3]')?.textContent":"document.querySelector('main')?.textContent";
+    await expect.poll(()=>cockpit.guest(next,check).catch(()=>""),{timeout:15000}).toContain(expected);
+  }
+});
+
+test("Office desktop reads cells, document text and slides without PDF",async({cockpit})=>{
+  test.skip(process.platform!=="win32" || !process.env.COCKPIT_OFFICE_FIXTURES,"Requires local Office and trusted test files");
+  test.setTimeout(240000);
+  for(const ext of ["xlsx","docx","pptx"]){
+    const name="確認."+ext;
+    const file=join(cockpit.directory,name),original=await readFile(join(process.env.COCKPIT_OFFICE_FIXTURES!,name));
+    await writeFile(file,original);
+    const id=await cockpit.add(file);
+    const read=(script:string)=>cockpit.guest(id,script);
+    expect((await cockpit.snapshot()).targets.find(item=>item.id===id)?.kind).toBe("office");
+    await expect.poll(()=>read("[document.querySelector('main')?.childElementCount||0,document.body.innerText.slice(0,130)]").catch(()=>[]),{timeout:12000}).toEqual([expect.any(Number),expect.stringContaining(ext==="xlsx"?"計算":ext==="docx"?"表の確認":"提案1")]);
+    if(ext==="xlsx"){
+      expect(await read("document.querySelector('nav').textContent")).not.toContain("hidden");
+      await read("document.querySelector('nav button:last-child').click();document.querySelector('[data-ref=B2]').click()");
+      expect(await read("[document.querySelector('input').value,document.querySelector('td.active').textContent]")).toEqual(["=1+2","3"]);
+    }else if(ext==="docx"){
+      expect(await read("document.querySelector('article').innerText")).toContain("表の確認");
+      expect(await read("document.querySelector('article script')===null")).toBe(true);
+    }else{
+      await read("document.querySelector('nav button:last-child').click()");
+      await expect.poll(()=>read("document.images[0].naturalWidth")).toBe(1500);
+      expect(await read("document.querySelector('pre').innerText")).toContain("提案2");
+    }
+    expect((await readFile(file)).equals(original)).toBe(true);
+  }
+});
+
+test("Office desktop previews only explicit files as PDF",async({cockpit})=>{
+  test.skip(process.platform!=="win32" || !process.env.COCKPIT_OFFICE_FIXTURES,"Requires local Office and trusted test files");
+  test.setTimeout(210000);
+  const {app,page,directory,snapshot}=cockpit;
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  await page.evaluate(()=>window.localStorage.setItem("cockpit.disableWebgl","1"));
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  const terminal=page.getByTestId(/^terminal-/u);
+  await expect(terminal).toBeVisible();
+  const sessionId=(await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
+  await expect.poll(()=>page.evaluate(async id=>(await window.cockpit!.getBootstrap()).workspace.sessions.some(s=>s.id===id),sessionId)).toBe(true);
+  // Verify the Windows handoff without opening a real document on the user's desktop.
+  await app.evaluate(({shell})=>{
+    const opened:string[]=[];
+    Reflect.set(shell,"officeTestPaths",opened);
+    shell.openPath=async path=>{opened.push(path);return "";};
+  });
+  const opened=()=>app.evaluate(({shell})=>Reflect.get(shell,"officeTestPaths") as string[]);
+  const expected:string[]=[];
+  for(const ext of ["docx","xlsx","pptx"]){
+    const name="確認."+ext;
+    const file=join(directory,name);
+    const original=await readFile(join(process.env.COCKPIT_OFFICE_FIXTURES!,name));
+    await writeFile(file,original);
+    await app.evaluate(({BrowserWindow},payload)=>BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",payload),{sessionId,data:"\x1b[2J\x1b[H  "+name+"\r\n"});
+    const row=terminal.locator(".xterm-rows > div").filter({hasText:name}).first();
+    await expect(row).toBeVisible();
+    const box=(await row.boundingBox())!;
+    await page.mouse.dblclick(box.x+30,box.y+box.height/2);
+    const choice=page.locator(".office-options").getByRole("button",{name:/印刷表示（PDF）/u});
+    await expect(page.locator(".office-options")).toContainText(name);
+    expect((await snapshot()).targets.some(t=>t.name===name)).toBe(false);
+    await choice.click();
+    await expect(page.getByRole("tab",{name:name+" · PDF",exact:true})).toHaveAttribute("aria-selected","true",{timeout:65000});
+    const item=(await snapshot()).targets.find(t=>t.name===name+" · PDF")!;
+    expect(item.kind).toBe("pdf");
+    await expect.poll(()=>app.evaluate(async({webContents})=>{
+      const pdf=webContents.getAllWebContents().filter(w=>w.getURL().startsWith("file:") && w.getURL().includes(".pdf#view="));
+      return Promise.all(pdf.map(w=>w.executeJavaScript("document.contentType")));
+    }),{timeout:15000}).toEqual(Array((await snapshot()).targets.length).fill("application/pdf"));
+    if(ext==="xlsx"){
+      const sheet=page.getByLabel("シート",{exact:true});
+      await expect(sheet).toBeVisible();
+      expect(item.sheets).not.toContain("hidden");
+      const name=item.sheets!.at(-1)!;
+      await sheet.selectOption(name);
+      await expect.poll(async()=>(await snapshot()).targets.find(t=>t.id===item.id)?.sheet,{timeout:60000}).toBe(name);
+      await expect(sheet).toBeEnabled();
+      await page.getByLabel("セル範囲",{exact:true}).fill("A1:B2");
+      await page.getByRole("button",{name:"範囲を表示"}).click();
+      await expect(page.locator(".excel-formulas")).toContainText("A1:B2",{timeout:65000});
+      await page.locator(".excel-formulas summary").click();
+      await expect(page.locator(".excel-formulas")).toContainText("B2 =1+2");
+      await expect(sheet).toBeEnabled();
+    }
+    expect((await readFile(file)).equals(original)).toBe(true);
+    expected.push(file);
+    await page.getByRole("button",{name:"原本を開く",exact:true}).click();
+    await expect.poll(opened).toEqual(expected);
+    if(ext==="pptx"){
+      await writeFile(file,Buffer.concat([original,Buffer.from("changed")]));
+      const tabId=(await snapshot()).tabId;
+      const result=await page.evaluate(({tabId,targetId})=>window.cockpit!.preview!.request({
+        action:"open-office",tabId,targetId,
+      }),{tabId,targetId:item.id});
+      expect(result.ok).toBe(false);
+      expect(await opened()).toEqual(expected);
+    }
+  }
+});
+
+test("Codex article and video links open from both hard-wrapped rows", async ({cockpit})=>{
+  test.setTimeout(90000);
+  const {app,page,directory}=cockpit;
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  await page.evaluate(()=>window.localStorage.setItem("cockpit.disableWebgl","1"));
+  const folder=join(directory,"products","cli-cockpit","07_作業記録","20261221-作業一覧ツアーとDEMO1");
+  await mkdir(folder,{recursive:true});
+  await writeFile(join(folder,"DEMO1-preview.html"),"<h1>Article</h1>");
+  await promisify(execFile)("ffmpeg",["-loglevel","error","-f","lavfi","-i","color=c=green:s=320x180:r=24","-t","1","-c:v","libx264","-pix_fmt","yuv420p",join(folder,"input-destination.mp4")],{windowsHide:true});
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await page.keyboard.press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  const terminal=page.getByTestId(/^terminal-/u);
+  await expect(terminal).toBeVisible();
+  const sessionId=(await terminal.getAttribute("data-testid"))!.slice(9);
+  const clicks=await page.evaluateHandle(()=>{
+    const paths:string[]=[];
+    window.addEventListener("cockpit-preview-file",event=>paths.push((event as globalThis.CustomEvent<{path:string}>).detail.path));
+    return paths;
+  });
+  const data="\x1b[2J\x1b[H  記事の確認版を開く (products/cli-cockpit/07_作業記録/20261221-作業一覧ツアーと\r\n  DEMO1/DEMO1-preview.html)\r\n  新作のRemotion動画を見る (products/cli-cockpit/07_作業記録/20261221-作業一覧ツ\r\n  アーとDEMO1/input-destination.mp4)";
+  const send=()=>app.evaluate(({BrowserWindow},payload)=>BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",payload),{sessionId,data});
+  await send();
+  for(const [label,cell,name,count] of [
+    ["記事の確認版",30,"DEMO1-preview.html",1],["アーとDEMO1",4,"input-destination.mp4",1],
+    ["DEMO1-preview.html",7,"DEMO1-preview.html",1],["新作のRemotion",32,"input-destination.mp4",1],
+    ["記事の確認版",4,"DEMO1-preview.html",2],["アーとDEMO1",15,"input-destination.mp4",2]
+  ] as const){
+    const line=terminal.locator(".xterm-rows > div").filter({hasText:label}).first();
+    await expect(line).toBeVisible();
+    const b=(await line.boundingBox())!;
+    const x=b.x+cell*8,y=b.y+b.height/2;
+    await page.mouse.move(5,5);
+    await page.mouse.move(x,y);
+    await expect(terminal.locator(".xterm-screen")).toHaveClass(/xterm-cursor-pointer/u);
+    await page.mouse.click(x,y,{clickCount:count});
+    await expect.poll(()=>clicks.evaluate(paths=>paths.at(-1))).toBe("products/cli-cockpit/07_作業記録/20261221-作業一覧ツアーとDEMO1/"+name);
+    await expect(page.getByRole("tab",{name,exact:true})).toHaveAttribute("aria-selected","true");
+  }
+  expect((await cockpit.snapshot()).targets.map(t=>t.source).sort()).toEqual([join(folder,"DEMO1-preview.html"),join(folder,"input-destination.mp4")].sort());
+});
+
+test("double click opens the chosen wrapped document and screen picker follows the terminal", async ({cockpit},info)=>{
+  test.setTimeout(90000);
+  const {app,page,directory}=cockpit;
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  await page.evaluate(()=>window.localStorage.setItem("cockpit.disableWebgl","1"));
+  await mkdir(join(directory,"output"));
+  const old=join(directory,"old.html");
+  await writeFile(old,"<h1>Old</h1>");
+  await writeFile(join(directory,"output","提案書 2026.html"),"<h1>Proposal</h1>");
+  await writeFile(join(directory,"output","費用.pdf"),pdfFixture("Costs"));
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  const terminal=page.getByTestId(/^terminal-/u);
+  await expect(terminal).toBeVisible();
+  const sessionId=(await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
+  await expect.poll(()=>page.evaluate(async id=>(await window.cockpit!.getBootstrap()).workspace.sessions.some(s=>s.id===id),sessionId)).toBe(true);
+  const send=async(data:string)=>app.evaluate(({BrowserWindow},payload)=>BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",payload),{sessionId,data});
+  await cockpit.add(old);
+  await send("\x1b[2J\x1b[H① 提案書（68ページ）\r\n  (output/提\r\n  案書 2026.html)\r\n\r\n② 費用の相談（1ページ）\r\n  (output/費\r\n  用.pdf)\r\n普通の文章");
+  const dbl=async(text:string)=>{
+    const row=terminal.locator(".xterm-rows > div").filter({hasText:text}).first();
+    await expect(row).toBeVisible();
+    const b=(await row.boundingBox())!;
+    await page.mouse.dblclick(b.x+30,b.y+b.height/2);
+  };
+  const selected=(name:string)=>expect(page.getByRole("tab",{name,exact:true})).toHaveAttribute("aria-selected","true");
+  await dbl("普通の文章");
+  await selected("old.html");
+  await dbl("① 提案書");
+  await selected("提案書 2026.html");
+  await dbl("用.pdf");
+  await selected("費用.pdf");
+  await page.getByRole("button",{name:"画面の資料を開く"}).click();
+  const options=page.locator(".screen-file-options strong");
+  await expect(options).toHaveCount(2);
+  await expect(options.filter({hasText:"費用の相談"})).toBeVisible();
+  await page.screenshot({path:info.outputPath("choose.png")});
+  await options.filter({hasText:"提案書"}).click();
+  await selected("提案書 2026.html");
+  if (process.platform === "win32") {
+    const prefix = "DEMO1下書き_修正依頼を漏らさない";
+    const suffix = "仕組み_20261223";
+    const folder = join(directory, "営業・広報", "07_作業記録");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, prefix + suffix + ".html"), "<h1>Wrapped</h1>");
+    await writeFile(join(folder, prefix + suffix + ".md"), "# Wrapped");
+    await writeFile(join(directory, suffix + ".html"), "<h1>Wrong file</h1>");
+    const head = join(folder, prefix);
+    await send("\x1b[2J\x1b[H  " + head + "\r\n  " + suffix + ".html\r\n\r\n  " + head + "\r\n  " + suffix + ".md");
+    await dbl(suffix + ".html");
+    await selected(prefix + suffix + ".html");
+    await expect(page.getByRole("tab", { name: suffix + ".html", exact: true })).toHaveCount(0);
+    await dbl(suffix + ".md");
+    await selected(prefix + suffix + ".md");
+    await send("\x1b[2J\x1b[H  "+prefix+suffix+".html");
+    await dbl(prefix+suffix+".html");
+    await selected(prefix + suffix + ".html");
+    await writeFile(join(directory,prefix+suffix+".html"),"<h1>Second file</h1>");
+    await page.getByRole("tab",{name:prefix+suffix+".md",exact:true}).click();
+    await dbl(prefix+suffix+".html");
+    await expect(options).toHaveCount(2);
+    await page.getByRole("dialog",{name:"ファイル・URLを追加"}).getByRole("button",{name:"閉じる"}).click();
+    await send("\x1b[2J\x1b[H  " + head + "\r\n  " + suffix + ".html\r\n\r\n  " + head + "\r\n  " + suffix + ".md");
+    await dbl(head.slice(0, 8));
+    await selected(prefix + suffix + ".html");
+    await page.getByRole("button", { name: "画面の資料を開く" }).click();
+    await expect(options).toHaveCount(2);
+    await options.filter({ hasText: prefix + suffix + ".md" }).click();
+    await selected(prefix + suffix + ".md");
+    await page.getByRole("tab", { name: "提案書 2026.html", exact: true }).click();
+  }
+  const external=info.outputPath("scratchpad","future-me","compare_v2.jpg");
+  await mkdir(dirname(external),{recursive:true});
+  const png=await pngFixture(app);
+  await writeFile(external,Buffer.from(await app.evaluate(({nativeImage},data)=>
+    nativeImage.createFromBuffer(Buffer.from(data,"base64")).toJPEG(90).toString("base64"),png.toString("base64")),"base64"));
+  await send("\x1b[2J\x1b[H  "+external);
+  const outside=page.getByRole("button",{name:/作業フォルダ外のファイルを開く/u});
+  await expect(terminal.locator(".xterm-rows")).toContainText("compare_v2.jpg");
+  await page.getByRole("button",{name:"画面の資料を開く"}).click();
+  await expect(outside).toContainText(external);
+  await expect(page.getByRole("tab",{name:"compare_v2.jpg"})).toHaveCount(0);
+  await page.getByRole("dialog",{name:"ファイル・URLを追加"}).getByRole("button",{name:"閉じる"}).click();
+  await selected("提案書 2026.html");
+  // The path length depends on the output directory. Locate the actual glyphs
+  // on either side of a soft wrap instead of requiring the basename in one row.
+  const point=await terminal.locator(".xterm-rows").evaluate(rows=>{
+    const walker=document.createTreeWalker(rows,window.NodeFilter.SHOW_TEXT);
+    const nodes: (typeof walker.currentNode)[]=[];
+    let line="";
+    while(walker.nextNode()){
+      const node=walker.currentNode;
+      nodes.push(node);
+      line+=node.textContent;
+    }
+    const name="compare_v2.jpg";
+    const start=line.indexOf(name);
+    if(start<0) throw new Error("Missing external image path");
+    let offset=start+Math.floor(name.length/2);
+    for(const node of nodes){
+      const length=node.textContent?.length??0;
+      if(offset>=length){ offset-=length;continue; }
+      const range=document.createRange();
+      range.setStart(node,offset);
+      range.setEnd(node,offset+1);
+      const rect=range.getBoundingClientRect();
+      return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+    }
+    throw new Error("Missing terminal cell");
+  });
+  await page.mouse.dblclick(point.x,point.y);
+  await expect(outside).toContainText(external);
+  await outside.click();
+  await selected("compare_v2.jpg");
+
+  const images=join(directory,"scratchpad","clinic","img");
+  await mkdir(images,{recursive:true});
+  for(const name of ["4案の比較.jpg","案1_断面図の医院.jpg"]) await writeFile(join(images,name),await readFile(external));
+  await send("\x1b[2J\x1b[H › [image] 4案の比較.jpg (3MB)\r\n › [image] 案1_断面図の医院.jpg (2.2MB)");
+  await expect(terminal.locator(".xterm-rows")).toContainText("4案の比較.jpg");
+  await page.getByRole("button",{name:"画面の資料を開く"}).click();
+  await expect(options).toHaveCount(2);
+  await options.filter({hasText:"4案の比較.jpg"}).click();
+  await selected("4案の比較.jpg");
+  await dbl("案1_断面図の医院.jpg");
+  await selected("案1_断面図の医院.jpg");
+  const webp=info.outputPath("home_calf_m.webp");
+  const encoded=await page.evaluate(()=>document.createElement("canvas").toDataURL("image/webp").split(",")[1]);
+  await writeFile(webp,Buffer.from(encoded,"base64"));
+  await send("\x1b[2J\x1b[H  "+webp+"  │ https://example.invalid");
+  await expect(terminal.locator(".xterm-rows")).toContainText("home_calf_m.webp");
+  await page.getByRole("button",{name:"画面の資料を開く"}).click();
+  await expect(outside).toContainText(webp);
+  await outside.click();
+  await selected("home_calf_m.webp");
+  const webpId=(await cockpit.snapshot()).targets.find(item=>item.source===webp)!.id;
+  await expect.poll(()=>cockpit.guest(webpId,"document.images[0]?.naturalWidth").catch(()=>0)).toBe(300);
+
+  const toggle=page.getByTestId("preview-toggle");
+  await toggle.click();
+  await send("\x1b[2J\x1b[H(output/費用.pdf)");
+  await expect(terminal.locator(".xterm-rows")).toContainText("費用.pdf");
+  await toggle.click();
+  await selected("費用.pdf");
+});
+
+test("release notes stay available after reading without interrupting startup", async ({cockpit},info)=>{
+  const {page}=cockpit;
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  const notes=page.getByRole("dialog",{name:"リリースノート"});
+  await expect(notes).toHaveCount(0);
+  await page.reload();
+  await button("新機能").click();
+  await expect(notes.getByText("会話から資料を開く")).toBeVisible();
+  await expect(button("新機能")).toHaveCount(0);
+  await page.screenshot({path:info.outputPath("notes.png")});
+  await notes.getByRole("button",{name:"使い方とショートカット"}).click();
+  await expect(page.getByText("表示が崩れたとき",{exact:true})).toBeVisible();
+  await button("リリースノート").click();
+  await expect(notes).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(notes).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("launcher")).toBeVisible();
+  await expect(button("新機能")).toHaveCount(0);
+  await button("設定").click();
+  await button("リリースノート").click();
+  await expect(notes).toBeVisible();
+  await notes.getByRole("button",{name:"閉じる"}).click();
+  await expect(notes).toHaveCount(0);
+  await page.keyboard.press("F1");
+  await button("リリースノート").click();
+  await expect(notes).toBeVisible();
+});
+
+test("tabbed settings fit small windows and keep changes after closing",async({cockpit},info)=>{
+  const {page}=cockpit;
+  const gear=page.getByRole("button",{name:"設定",exact:true});
+  const dialog=page.getByRole("dialog",{name:"設定",exact:true});
+  const tab=(name:string)=>dialog.getByRole("tab",{name,exact:true});
+  await page.setViewportSize({width:760,height:600});
+  await gear.click();
+  await expect(tab("画面表示")).toBeFocused();
+  await page.getByTestId("ui-modern").click();
+  await page.getByTestId("compact-sidebar").check();
+  await page.screenshot({path:info.outputPath("settings.png")});
+  await tab("画面表示").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tab("通知")).toHaveAttribute("aria-selected","true");
+  await page.getByTestId("notify-master").uncheck();
+  await expect(page.getByTestId("notify-idle")).toBeDisabled();
+  await page.getByTestId("notify-master").check();
+  await page.getByTestId("notify-idle").check();
+  await tab("キー操作").click();
+  await page.getByTestId("ctrl-c-toggle").check();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(gear).toBeFocused();
+  await page.setViewportSize({width:390,height:600});
+  await gear.click();
+  await expect(page.getByTestId("compact-sidebar")).toBeChecked();
+  for(const name of ["画面表示","通知","キー操作","AIと起動","履歴と終了"]){
+    await tab(name).click();
+    await expect(dialog.getByRole("tabpanel",{name,exact:true})).toBeVisible();
+    expect(await dialog.evaluate(d=>[d,...d.querySelectorAll("[role=tabpanel],[role=tablist],footer")].every(e=>e.scrollWidth<=e.clientWidth && e.getBoundingClientRect().bottom<=window.innerHeight))).toBe(true);
+    if(name==="キー操作") await expect(page.getByTestId("ctrl-c-toggle")).toBeChecked();
+    if(name==="AIと起動") await page.screenshot({path:info.outputPath("small.png")});
+  }
+  await expect(dialog.getByText(/超過分はすぐに消え/u)).toBeVisible();
+  await dialog.getByRole("button",{name:"閉じる"}).click();
+  await expect(dialog).toHaveCount(0);
+  await gear.click();
+  await page.mouse.click(3,3);
+  await expect(dialog).toHaveCount(0);
+});
+
+test("font defaults from release notes persist and respect individual terminals",async({cockpit},info)=>{
+  test.setTimeout(80000);
+  const {app,page,directory}=cockpit;
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  const settings=page.getByRole("dialog",{name:"設定",exact:true});
+  const larger=button("文字を大きくする");
+  await button("新機能").click();
+  await button("AIと起動を開く").click();
+  await expect(page.getByTestId("show-google")).toBeVisible();
+  await button("リリースノート").click();
+  await button("文字サイズを設定").click();
+  await page.getByTestId("ui-modern").click();
+  await larger.click();
+  await larger.click();
+  await expect(settings.locator(".font-sample")).toHaveCSS("font-size","15px");
+  await page.screenshot({path:info.outputPath("font.png")});
+  await page.keyboard.press("Escape");
+  await expect.poll(async()=>page.evaluate(async()=>(await window.cockpit!.getBootstrap()).workspace.settings.terminalFontSize)).toBe(15);
+  await page.reload();
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  const row=page.locator(".session-list .session-row").first();
+  const menu=page.getByTestId("session-menu");
+  const checkSize=async(size:string)=>{
+    await row.click({button:"right"});
+    await expect(menu.getByText(size,{exact:true})).toBeVisible();
+  };
+  await checkSize("15px");
+  await menu.getByText("A+",{exact:true}).click();
+  await page.keyboard.press("Escape");
+  await button("設定").click();
+  await button("13pxに戻す").click();
+  await page.keyboard.press("Escape");
+  await checkSize("16px");
+  await menu.getByText("16px",{exact:true}).click();
+  await expect(menu.getByText("13px",{exact:true})).toBeVisible();
+  await page.keyboard.press("Escape");
+  await button("設定").click();
+  await larger.click();
+  await page.keyboard.press("Escape");
+  await checkSize("14px");
+});
+
+test("focus mode gives the PDF more height without losing the conversation or current page",async({cockpit},info)=>{
+  test.setTimeout(85000);
+  const {page,app,directory}=cockpit;
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  await button("設定").click();
+  await page.getByTestId("ui-modern").click();
+  await page.keyboard.press("Escape");
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  const terminal=page.getByTestId(/^terminal-/u);
+  await expect(terminal).toBeVisible();
+  const sessionId=(await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
+  await app.evaluate(({BrowserWindow},id)=>BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",
+    {sessionId:id,data:"資料を開きました。2ページ目を確認してください。\r\n"}),sessionId);
+  const doc=join(directory,"report.pdf");
+  await writeFile(doc,pdfFixture("FirstPage","NeedleOnSecondPage"));
+  await cockpit.add(doc);
+  const current=()=>app.evaluate(async({webContents,BrowserWindow})=>{
+    const contents=webContents.getAllWebContents().find(wc=>wc.getURL().includes(".pdf"));
+    const frame=contents?.mainFrame.framesInSubtree.find(f=>f.url.startsWith("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/"));
+    const view=BrowserWindow.getAllWindows()[0].contentView.children.find(v=>"webContents" in v && v.webContents===contents);
+    return {id:contents?.id,height:view?.getBounds().height??0,
+      page:await frame?.executeJavaScript("document.querySelector('pdf-viewer')?.shadowRoot?.querySelector('viewer-toolbar')?.pageNo")};
+  });
+  await expect.poll(async()=>(await current()).page).toBe(1);
+  await button("資料内を検索").click();
+  const field=page.getByRole("textbox",{name:"資料内を検索"});
+  await field.fill("NeedleOnSecondPage");
+  await field.press("Enter");
+  await expect.poll(async()=>(await current()).page).toBe(2);
+  await field.press("Escape");
+  await expect(field).toBeHidden();
+  const surface=page.getByTestId("preview-surface");
+  const original=Math.floor((await surface.boundingBox())!.height);
+  await expect.poll(async()=>(await current()).height).toBe(original);
+  const before=await current();
+  const focus=button("集中モード");
+  await focus.click();
+  for(const selector of [".sidebar",".session-toolbar",".tab-bar",".preview-workspace-toolbar",".preview-target-bar",".preview-location",".preview-comparison-actions",".preview-footer"]){
+    await expect(page.locator(selector).first()).toBeHidden();
+  }
+  await expect(page.locator(".preview-cli")).toBeVisible();
+  await expect.poll(async()=>(await current()).height).toBeGreaterThan(original+180);
+  const reading=await current();
+  expect(reading).toMatchObject({page:2,id:before.id});
+  await expect(terminal).toBeVisible();
+  await writeFile(info.outputPath("reading-height.json"),JSON.stringify({before:original,after:reading.height,page:reading.page}));
+  const image=await app.evaluate(async({BrowserWindow})=>(await BrowserWindow.getAllWindows()[0].capturePage()).toPNG().toString("base64"));
+  await writeFile(info.outputPath("reading.png"),Buffer.from(image,"base64"));
+  await button("操作欄を表示").click();
+  await expect(page.locator(".preview-target-bar")).toBeVisible();
+  await expect(page.locator(".tab-bar")).toBeHidden();
+  await button("操作欄を隠す").click();
+  await focus.click();
+  await expect(page.locator(".tab-bar")).toBeVisible();
+  await expect.poll(current).toEqual(before);
+  await button("プレビューを拡大").click();
+  await expect(page.locator(".preview-cli")).toBeHidden();
+  await expect(page.locator(".tab-bar")).toBeHidden();
+  await expect.poll(async()=>(await current()).height).toBe(reading.height);
+  await button("並べて表示に戻す").click();
+  await expect(page.locator(".preview-cli")).toBeVisible();
+  await expect.poll(current).toEqual(before);
+});
+
+test("practice tour never sends or changes a draft and reopens from Sessions",async({cockpit},info)=>{
+  test.setTimeout(85000);
+  const {page,app,directory}=cockpit;
+  const tour=page.getByTestId("desk-tour");
+  const button=(name:string)=>tour.getByRole("button",{name,exact:true});
+  const start=page.getByRole("button",{name:"作業一覧を試す"});
+  await expect(tour).toHaveCount(0);
+  await page.getByRole("button",{name:"新機能"}).click();
+  await start.click();
+  await expect(tour).toBeVisible();
+  await tour.screenshot({path:info.outputPath("tour-start.png")});
+  await button("次へ").click();
+  await tour.getByRole("textbox").fill("練習用の依頼");
+  await button("次へ").click();
+  await button("端末に貼り付ける").click();
+  await expect(tour.getByRole("status")).toContainText("練習用の依頼");
+  await page.keyboard.press("Escape");
+  await expect(tour).toHaveCount(0);
+  await expect(start).toBeFocused();
+  await page.getByRole("button",{name:"画面表示を開く"}).click();
+  await page.getByTestId("ui-modern").click();
+  await page.keyboard.press("Escape");
+  await app.evaluate(({ipcMain})=>{
+    ipcMain.removeHandler("cockpit:pty-spawn");
+    ipcMain.handle("cockpit:pty-spawn",(_event,request:SpawnSessionRequest)=>({session:{...request,status:"idle",startedAt:Date.now(),shouldRestore:true}}));
+  });
+  const launcher=page.getByTestId("launcher");
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
+  await launcher.getByRole("combobox",{name:"プロジェクト"}).press("Escape");
+  await launcher.getByRole("button",{name:/Start Session/u}).click();
+  await expect(page.getByTestId(/^terminal-/u)).toBeVisible();
+  await page.getByTestId("desk-open").click();
+  const original=page.getByTestId("desk").locator(".session-draft");
+  await original.fill("作業中の下書き");
+  await start.click();
+  await tour.getByRole("button",{name:/売上の分析/u}).click();
+  await button("次へ").click();
+  await expect(tour.getByRole("textbox")).not.toHaveValue("練習用の依頼");
+  await button("次へ").click();
+  await button("作業後の貼り付けを予約").click();
+  await expect(tour.getByText("予約中（練習）")).toBeVisible();
+  await tour.screenshot({path:info.outputPath("tour-queue.png")});
+  await button("予約を解除").click();
+  await button("次へ").click();
+  await button("選んだ下書きに追記").click();
+  await expect(tour.getByRole("status")).toContainText("先月と比べて");
+  await button("戻る").click();
+  await button("次へ").click();
+  await button("ツアーを終了").click();
+  await expect(original).toHaveValue("作業中の下書き");
+  await expect(start).toBeFocused();
+  await expect(page.getByTestId("desk").getByText("予約を解除")).toHaveCount(0);
 });

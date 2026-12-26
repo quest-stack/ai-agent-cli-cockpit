@@ -36,7 +36,7 @@ export class CodexConversationObserver {
       // no rollout and cannot be resumed after the client closes.
       if (thread.ephemeral !== true && (thread.ephemeral === false || Boolean(thread.path))) this.onConversation(thread.id);
     }
-  }, true);
+  }, true, () => this.pending.size > 0);
 
   constructor(private readonly onConversation: (id: string) => void) {}
 }
@@ -54,11 +54,37 @@ export class WebSocketMessageObserver {
   private skip = 0;
   private disabled = false;
 
-  constructor(private readonly onMessage: (message: unknown) => void, private headers = false) {}
+  constructor(
+    private readonly onMessage: (message: unknown) => void,
+    private headers = false,
+    private readonly interested: () => boolean = () => true,
+  ) {}
+
+  // Own the storage. Never unmask or overwrite bytes piped to the TUI.
+  private append(chunk: Buffer): void {
+    const size = this.buffer.length + chunk.length;
+    const offset = this.buffer.byteOffset;
+    if (this.buffer.length && offset + size <= this.buffer.buffer.byteLength) {
+      this.buffer = Buffer.from(this.buffer.buffer, offset, size);
+      chunk.copy(this.buffer, size - chunk.length);
+      return;
+    }
+    const next = Buffer.allocUnsafeSlow(Math.max(size, this.buffer.length * 2));
+    this.buffer.copy(next);
+    chunk.copy(next, this.buffer.length);
+    this.buffer = next.subarray(0, size);
+  }
 
   push(chunk: Buffer): void {
     if (this.disabled) return;
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    // Discard skipped payloads directly, even across many network reads.
+    if (this.skip) {
+      const count = Math.min(this.skip, chunk.length);
+      this.skip -= count;
+      chunk = chunk.subarray(count);
+      if (!chunk.length) return;
+    }
+    this.append(chunk);
     if (this.headers) {
       const end = this.buffer.indexOf("\r\n\r\n");
       if (end < 0) {
@@ -94,16 +120,18 @@ export class WebSocketMessageObserver {
       const masked = Boolean(second & 128);
       const headerSize = offset + (masked ? 4 : 0);
       if (this.buffer.length < headerSize) return;
-      if (length > MAX_MESSAGE) {
+      const opcode = first & 15, final = Boolean(first & 128);
+      // No thread request outstanding: skip notifications (including large
+      // browser tool results) without buffering or parsing their JSON.
+      if (length > MAX_MESSAGE || (opcode < 8 && !this.interested())) {
         this.buffer = this.buffer.subarray(headerSize); this.skip = length;
         this.fragments = []; this.fragmentSize = 0; this.textFragments = false;
         continue;
       }
       if (this.buffer.length < headerSize + length) return;
-      const payload = Buffer.from(this.buffer.subarray(headerSize, headerSize + length));
+      const payload = this.buffer.subarray(headerSize, headerSize + length);
       if (masked) for (let i = 0; i < payload.length; i += 1) payload[i] ^= this.buffer[offset + i % 4];
       this.buffer = this.buffer.subarray(headerSize + length);
-      const opcode = first & 15, final = Boolean(first & 128);
       if (opcode >= 8) continue;
       if (opcode === 1) {
         this.fragments = []; this.fragmentSize = 0; this.textFragments = true;
@@ -112,14 +140,19 @@ export class WebSocketMessageObserver {
       if (this.fragmentSize > MAX_MESSAGE) {
         this.fragments = []; this.fragmentSize = 0; this.textFragments = false; continue;
       }
-      this.fragments.push(payload);
+      if (!final || this.fragments.length) this.fragments.push(Buffer.from(payload));
       if (final) {
         let message: unknown;
-        try { message = JSON.parse(Buffer.concat(this.fragments).toString("utf8")) as unknown; } catch { /* Not a JSON message. */ }
+        try {
+          const body = this.fragments.length ? Buffer.concat(this.fragments) : payload;
+          message = JSON.parse(body.toString("utf8")) as unknown;
+        } catch { /* Not a JSON message. */ }
         this.fragments = []; this.fragmentSize = 0; this.textFragments = false;
         if (message !== undefined) this.onMessage(message);
       }
     }
+    // A zero-length view otherwise retains the last complete response.
+    this.buffer = Buffer.alloc(0);
   }
 
   private disable(): void {

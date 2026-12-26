@@ -22,6 +22,7 @@
 .preview-workspace .preview-view-switch button[aria-pressed="true"] { background: var(--bg-2); color: var(--accent); }
 .preview-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; position: relative; }
 .preview-native-surface { align-items: center; color: var(--fg-dim); display: flex; flex: 1; font-size: 11px; justify-content: center; min-height: 0; min-width: 0; }
+.visual-diff-region[data-current] { outline:3px solid #6bb9ff; outline-offset:2px; }
 .preview-native-surface.is-responsive { background: var(--bg-0); }
 .preview-viewport-controls { align-items: center; border-bottom: 1px solid var(--border); display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 8px 12px; padding: 8px 10px; }
 .preview-viewport-presets { align-items: center; display: flex; gap: 2px; }
@@ -166,3 +167,58 @@
   .preview-empty h2 { font-size: 18px; }
   .preview-footer { align-items: flex-start; }
 }
+
+.preview-location button[aria-pressed=true] {color:#90caff;background:#253f5a}
+.preview-location input {min-width:0;flex:1;background:var(--bg-1);color:var(--fg);border:1px solid var(--border);padding:4px 8px;border-radius:4px}
+
+.artifact-list {display:grid;gap:7px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.artifact-list input[type=search] {width:100%;min-width:0}
+.artifact-list label,.artifact-list summary,.artifact-list details p{font-size:12px;line-height:1.65}
+.artifact-list label{display:flex;align-items:center;gap:6px}
+.artifact-list summary{cursor:pointer;color:#a5d4ff}
+.artifact-list details button{width:100%;margin:6px 0}
+.preview-chooser .artifact-list button {display:grid;gap:4px;text-align:left;padding:9px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.artifact-list b,.artifact-list small,.preview-region-header strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.artifact-list small {color:#aabed4}
+.preview-location .carry-preview {font-size:16px}
+
+.preview-workspace-toolbar .screen-documents {color:#b9dbff;border-color:#456588;background:#172738}
+.preview-workspace-toolbar .preview-trial-label {text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.screen-file-options {display:grid;gap:8px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.preview-workspace .screen-file-options button {display:grid;gap:5px;text-align:left;min-width:0;padding:11px;background:#182432;color:#e3f0ff;overflow-wrap:anywhere}
+.preview-workspace .screen-file-options button:hover {border-color:#86b8ed}
+.review-checks {display:grid;gap:4px;overflow:auto;max-height:105px;max-width:100%;overflow-wrap:anywhere}
+.visual-comparison-toolbar .review-checks label {white-space:normal;align-items:flex-start}
+.review-checks label:has(:checked){text-decoration:line-through;opacity:.7}
+.preview-comparison-actions input:not([type=checkbox]){width:95px;color:var(--fg);background:var(--bg-1);padding:6px;border:1px solid var(--border);border-radius:5px}
+.excel-formulas{flex:1 0 100%;min-width:0;max-height:105px;overflow:auto;color:#adcbe4;font-size:12px}
+.excel-formulas summary{cursor:pointer}
+.excel-formulas code{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+.preview-comparison-actions select{padding:4px;border:1px solid var(--border);border-radius:4px;background:var(--bg-1);color:var(--fg);max-width:190px}
+.screen-file-options small {color:#abc0d8;overflow-wrap:anywhere}
+.screen-file-options p {line-height:1.65;color:#cedbea}
+
+/* Keep the same WebContentsView and resize its existing surface. Leave active
+   find fields, update prompts and errors available while reading. */
+.preview-workspace[data-reading]:not(.is-narrow) > .preview-workspace-toolbar,
+.preview-workspace[data-reading] .preview-panel:has(> .preview-native-surface) >
+  :is(.preview-target-bar, .preview-location:has(code), .preview-viewport-controls, .preview-comparison-actions, .preview-footer) {
+  display: none;
+}
+.preview-workspace[data-reading] .preview-region-header { flex-basis: 31px; }
+.preview-workspace .preview-region-header .preview-tools-toggle {
+  width: auto;
+  padding: 0 9px;
+  color: #add6ff;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.preview-chooser.office-choice { top:50%;left:50%;right:auto;transform:translate(-50%,-50%);width:min(440px,calc(100% - 20px));padding:18px }
+.office-choice .office-options {padding:12px;background:var(--bg-0);border-radius:6px;overflow-wrap:anywhere}
+.office-choice .office-options small {font-size:11px;margin:5px 0 12px}
+.preview-workspace .office-options button {display:inline-flex;width:auto;margin:2px 5px 2px 0;padding:8px 12px;font-size:13px}
+.preview-workspace .office-options button:first-of-type {background:#ffbf63;color:#17130d;font-weight:700}
+.office-choice p {font-size:12px}
+
+.preview-location button.office-save{color:#ffbf63;white-space:nowrap;flex-shrink:0}

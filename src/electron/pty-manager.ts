@@ -7,15 +7,18 @@ import {
   DIAGNOSTIC_CATEGORIES,
   ExtendedKeyModeSequenceDetector,
   summarizeDiagnosticInput,
+  TRACE_TERMINAL_INPUT,
 } from "../shared/diagnostics";
 
 import { createBootstrapCommand, isCodexRemoteControlEnabled } from "./cli-bootstrap";
 import { CliActivityBridge } from "./cli-activity-bridge";
 import { CodexConversationProxy } from "./codex-conversation-proxy";
-import { StatusDetector } from "./status-detector";
-import { getShellLaunch } from "./shell-launch";
+import { reportedEdits } from "../shared/desk";
+import { StatusDetector, stripTerminalSequences } from "./status-detector";
+import { getShellLaunch, googlePath } from "./shell-launch";
 import { windowsManagedShellArgs, WindowsSessionJobs } from "./windows-session-job";
-import { getCliKind, getRestoredCliCommand } from "../shared/cli-launch";
+import { t } from "../shared/i18n";
+import { getCliKind, getRestoredCliCommand, isGoogle } from "../shared/cli-launch";
 import { providerConversationIdSchema } from "../shared/provider-conversation";
 
 import type { ProviderConversation } from "../shared/provider-conversation";
@@ -28,6 +31,8 @@ import type {
 } from "../shared/types";
 
 interface ManagedPty {
+  cwd: string;
+  stopping?: boolean;
   bootstrapWritten?: boolean;
   activity?: CliActivityBridge;
   codexProxy?: CodexConversationProxy;
@@ -181,6 +186,11 @@ export class PtyManager {
 
     const shell = getShellLaunch();
     const cli = getCliKind(request.command);
+    if (isGoogle(cli)) {
+      const path = await googlePath(cli,shell.path);
+      if (!path) throw new Error(t("{value0} が見つかりません。公式CLIを導入してCockpitを再起動してください。", {value0:cli}));
+      shell.path = path;
+    }
     if (request.stopBackgroundProcessesOnExit && (process.platform !== "win32" || cli !== "powershell")) {
       throw new Error("Background-process cleanup is available only for Windows PowerShell sessions.");
     }
@@ -251,6 +261,7 @@ export class PtyManager {
       new ExtendedKeyModeSequenceDetector();
 
     const managed: ManagedPty = {
+      cwd: request.cwd,
       codexProxy,
       conversation: request.conversation,
       status: "idle",
@@ -314,7 +325,10 @@ export class PtyManager {
           }),
         );
       }
+      const edits = (cli==="codex" || cli==="claude") && /Edited|Added|Deleted|Write\(|Update\(|Edit\(/u.test(data)
+        ? reportedEdits(stripTerminalSequences(data.slice(-32000))) : [];
       this.events.onData({
+        ...(edits.length ? {reportedEdits:edits} : {}),
         bootstrapWritten: managed.bootstrapWritten === true,
         data,
         sessionId: request.id,
@@ -366,7 +380,7 @@ export class PtyManager {
   private flushBootstrap(sessionId: string, reason: string): void {
     const target = this.processes.get(sessionId);
     const pending = target?.pendingBootstrap;
-    if (!target || !pending) {
+    if (!target || target.stopping || !pending) {
       return;
     }
 
@@ -403,7 +417,7 @@ export class PtyManager {
     );
 
     const write = (endpoint?: string): void => {
-      if (this.processes.get(sessionId) !== target) return;
+      if (target.stopping || this.processes.get(sessionId) !== target) return;
       target.process.write(createBootstrapCommand(
         pending.command,
         getCliKind(pending.command) === "codex" && isCodexRemoteControlEnabled(),
@@ -453,7 +467,7 @@ export class PtyManager {
     }
     target.redrawTimer = setTimeout(() => {
       const current = this.processes.get(sessionId);
-      if (!current) {
+      if (current !== target || current.stopping) {
         return;
       }
       current.redrawTimer = undefined;
@@ -482,7 +496,7 @@ export class PtyManager {
 
       current.redrawTimer = setTimeout(() => {
         const restored = this.processes.get(sessionId);
-        if (!restored) {
+        if (restored !== target || restored.stopping) {
           return;
         }
         restored.redrawTimer = undefined;
@@ -506,29 +520,31 @@ export class PtyManager {
     }, REDRAW_DEBOUNCE_MS);
   }
 
-  write(sessionId: string, data: string): void {
+  write(sessionId: string, data: string): boolean {
     const target = this.processes.get(sessionId);
-    const payload = summarizeDiagnosticInput(data);
-    this.events.onDiagnostic(
-      DIAGNOSTIC_CATEGORIES.ptyWrite,
-      JSON.stringify({
-        receivedByteLength: payload.utf8ByteLength,
-        receivedUtf16Length: payload.utf16Length,
-        containsNonAscii: payload.containsNonAscii,
-        sessionId,
-        targetFound: target !== undefined,
-        writeInvoked: target !== undefined,
-      }),
-    );
-    if (!target) {
-      return;
+    if (target?.stopping) return false;
+    if (TRACE_TERMINAL_INPUT || !target) {
+      const payload = summarizeDiagnosticInput(data);
+      this.events.onDiagnostic(
+        DIAGNOSTIC_CATEGORIES.ptyWrite,
+        JSON.stringify({
+          receivedByteLength: payload.utf8ByteLength,
+          receivedUtf16Length: payload.utf16Length,
+          containsNonAscii: payload.containsNonAscii,
+          sessionId,
+          targetFound: target !== undefined,
+          writeInvoked: target !== undefined,
+        }),
+      );
     }
+    if (!target) return false;
 
     // Consume hooks already saved before the interrupt, so a later poll cannot
     // restore the tool observations that this input is about to release.
     if (data === "\u0003" || data === "\u001b") target.activity?.poll();
     target.detector.handleInput(data);
     target.process.write(data);
+    return true;
   }
 
   resize(
@@ -538,7 +554,9 @@ export class PtyManager {
     sizeSettled = false,
   ): void {
     const target = this.processes.get(sessionId);
-    if (!target) {
+    // ConPTY can have an exit code before node-pty delivers onExit. The
+    // renderer may still send a final fit while the terminal is closing.
+    if (!target || target.stopping) {
       this.events.onDiagnostic(
         DIAGNOSTIC_CATEGORIES.ptyResize,
         JSON.stringify({
@@ -547,7 +565,7 @@ export class PtyManager {
           appliedRows: "unavailable",
           receivedCols: cols,
           receivedRows: rows,
-          reason: "session-not-running",
+          reason: target ? "session-stopping" : "session-not-running",
           sessionId,
         }),
       );
@@ -609,7 +627,8 @@ export class PtyManager {
           sessionId,
         }),
       );
-      throw error;
+      // A natural exit also races the last fit. This fire-and-forget IPC
+      // has no caller to catch a native resize failure. Keep the diagnostic.
     }
   }
 
@@ -629,12 +648,24 @@ export class PtyManager {
   }
 
   private stopTerminal(target: ManagedPty): void {
+    if (target.stopping) return;
+    target.stopping = true;
     target.activity?.poll();
     target.activity?.dispose();
     target.codexProxy?.dispose();
     target.detector.dispose();
     this.clearBootstrapTimers(target);
     target.process.kill();
+  }
+
+  pauseIdle(sessionId:string,conversationId:string):Promise<void>{
+    const target=this.processes.get(sessionId);
+    target?.activity?.poll();
+    if (!target || !target.bootstrapWritten || target.pendingBootstrap || target.stopping || target.status!=="idle" ||
+        target.conversation?.id!==conversationId || !conversationId) {
+      return Promise.reject(new Error("Session no longer idle or conversation changed."));
+    }
+    return this.kill(sessionId);
   }
 
   kill(sessionId: string): Promise<void> {
@@ -673,6 +704,14 @@ export class PtyManager {
       this.windowsJobs.delete(sessionId);
     }
   }
+
+  processRoots() {
+    return [...this.processes].map(([id, pty]) => ({
+      id, pids: [pty.process.pid, ...(pty.codexProxy?.relayPids ?? [])],
+    }));
+  }
+
+  directory(id: string) { return this.processes.get(id)?.cwd; }
 
   async killAll(): Promise<void> {
     this.quitting = true;

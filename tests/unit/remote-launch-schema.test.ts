@@ -127,3 +127,11 @@ test("remote launch stays off for settings written before the feature existed", 
 
   assert.equal(parsed.remoteLaunchEnabled, false);
 });
+
+test("terminal font size is optional and bounded to integer pixels",()=>{
+  const base={alwaysConfirmClose:false,defaultCommand:"claude",notificationsEnabled:true,
+    pinned:[],scanRoots:[],sidebarWidth:240,tourCompleted:false};
+  assert.equal(appSettingsSchema.parse(base).terminalFontSize,undefined);
+  for (const size of [10,13,24]) assert.equal(appSettingsSchema.parse({...base,terminalFontSize:size}).terminalFontSize,size);
+  for (const size of [9,13.5,25]) assert.equal(appSettingsSchema.safeParse({...base,terminalFontSize:size}).success,false);
+});

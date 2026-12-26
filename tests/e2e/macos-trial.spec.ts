@@ -190,8 +190,9 @@ test("Mac remembers the selected CLI across app restart and a new pane", async (
 test("Mac cancel shortcut and button send Ctrl+C without changing copy mode", async () => {
   await start("shell");
   await page.getByRole("button", { name: "設定", exact: true }).click();
+  await page.getByTestId("settings-keys").click();
   await page.getByTestId("ctrl-c-toggle").check();
-  await page.getByRole("button", { name: "設定", exact: true }).click();
+  await page.keyboard.press("Escape");
   const input = page.locator(".xterm-helper-textarea");
   await input.focus();
   await page.keyboard.press("Control+c");

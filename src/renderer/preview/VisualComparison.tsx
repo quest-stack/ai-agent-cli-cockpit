@@ -11,6 +11,8 @@ import type { PreviewCapture, PreviewKind, PreviewVersion } from "../../shared/p
 import type { ChangeRegion } from "./visual-diff";
 
 export interface VisualComparisonData {
+  notes?:string[];
+  responsive?:boolean;
   name: string;
   kind: PreviewKind;
   before: PreviewCapture;
@@ -46,6 +48,18 @@ export function VisualComparison({ data: initial, onClose }: { data: VisualCompa
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const panes = useRef<Array<HTMLDivElement | null>>([]);
+  const [regionIndex, setRegionIndex] = useState(-1);
+  const stepRegion=(delta:number)=>{
+    const count=data.regions?.length??0;
+    if(!count) return;
+    const index=regionIndex<0 ? (delta>0?0:count-1) : (regionIndex+delta+count)%count;
+    setRegionIndex(index);
+    setHighlight(true);
+    window.requestAnimationFrame(()=>{
+      const marker=panes.current[0]?.querySelectorAll<HTMLElement>(".visual-diff-region")[index];
+      marker?.scrollIntoView({block:"center",inline:"center"});
+    });
+  };
   const [highlight, setHighlight] = useState(true);
   const [original, setOriginal] = useState(false);
   const [mode, setMode] = useState<"page" | "image">(data.page ? "page" : "image");
@@ -56,6 +70,7 @@ export function VisualComparison({ data: initial, onClose }: { data: VisualCompa
       const result = await cockpitApi.preview!.request({ action: "compare-versions", tabId: data.page.tabId, targetId: data.page.targetId, beforeId, afterId });
       if (!result.ok || !result.comparison) throw new Error("History unavailable");
       const { before, after, changedElements } = result.comparison;
+      setRegionIndex(-1);
       setData({ ...data, before, after, versions: result.versions, regions: await compareCaptures(before, after), page: { ...data.page, changedElements } });
     } catch { setSelectionError(true); }
     finally { setSelecting(false); }
@@ -68,7 +83,7 @@ export function VisualComparison({ data: initial, onClose }: { data: VisualCompa
 
   return createPortal(<dialog aria-labelledby="visual-comparison-title" className="visual-comparison-dialog" data-testid="visual-comparison"
     onCancel={(event) => { event.preventDefault(); onClose(); }} onKeyDown={(event) => event.stopPropagation()} ref={dialogRef}>
-    <header className="visual-comparison-heading"><div><h2 id="visual-comparison-title">{t("変更を見比べる")}</h2><p>{data.name}</p></div>
+    <header className="visual-comparison-heading"><div><h2 id="visual-comparison-title">{data.notes?t("指摘と見比べる"):data.responsive?t("PCとスマホを比較"):t("変更を見比べる")}</h2><p>{data.name}</p></div>
       <button aria-label={t("比較を閉じる")} className="button-muted" onClick={onClose} ref={closeRef} type="button"><X aria-hidden="true" size={18} /></button></header>
     <div className="visual-comparison-toolbar">
       {data.page && Boolean(data.versions?.length) && <div className="comparison-history">
@@ -79,16 +94,18 @@ export function VisualComparison({ data: initial, onClose }: { data: VisualCompa
           </select></label>)}
       </div>}
       {data.page && <div aria-label={t("比較の表示方法")} className="comparison-modes"><button aria-pressed={mode === "page"} onClick={() => setMode("page")} type="button">{t("ページ全体")}</button><button aria-pressed={mode === "image"} onClick={() => setMode("image")} type="button">{t("画像")}</button></div>}
-      <label><input checked={highlight} disabled={mode === "image" && !data.regions} onChange={(event) => setHighlight(event.target.checked)} type="checkbox" />{t("変更箇所を強調")}</label>
+      {data.notes && <div className="review-checks">{data.notes.map((note,i)=><label key={i}><input type="checkbox"/>{note}</label>)}</div>}
+      {mode==="image" && !!data.regions?.length && <div className="comparison-modes"><button type="button" onClick={()=>stepRegion(-1)}>{t("前の差分")}</button><span>{regionIndex<0?"–":regionIndex+1} / {data.regions.length}</span><button type="button" onClick={()=>stepRegion(1)}>{t("次の差分")}</button></div>}
+      {!data.notes && !data.responsive && <label><input checked={highlight} disabled={mode === "image" && !data.regions} onChange={(event) => setHighlight(event.target.checked)} type="checkbox" />{t("変更箇所を強調")}</label>}
       {mode === "image" && <label><input checked={original} onChange={(event) => setOriginal(event.target.checked)} type="checkbox" />{t("画像を原寸で表示")}</label>}
-      <span role="status">{data.pageUnavailable && mode === "image" ? t("ページ全体を保存できなかったため、画像で比較しています。")
+      <span role="status">{data.notes?t("表示位置や倍率も確認してください。"):data.responsive?t("同じページを2つの画面サイズで撮影した画像です。"):data.pageUnavailable && mode === "image" ? t("ページ全体を保存できなかったため、画像で比較しています。")
         : mode === "page" ? data.page?.changedElements ? t("変更した要素を囲んでいます。左右のページをスクロールできます。") : t("変更した要素はありません。左右のページをスクロールできます。")
         : !data.regions ? t("同じ表示条件で比較できないため、強調表示はオフです。")
         : data.regions.length ? t("変化した範囲を色で囲んでいます。") : t("強調する差分はありません。")}</span>
     </div>
     {selectionError && <p role="alert">{t("履歴を読み込めませんでした。比較を開き直してください。")}</p>}
     {mode === "page" && data.page ? <PageComparison key={`${data.before.page?.versionId}-${data.after.page?.versionId}`} data={data} highlight={highlight} /> : <div className="visual-comparison-images">{[data.before, data.after].map((capture, index) => <section className="visual-comparison-side" key={index}>
-      <h3>{data.versions?.length ? index === 0 ? t("左の版") : t("右の版") : index === 0 ? t("変更前（保存した基準）") : t("変更後（現在）")}<small>{capture.viewport.width} × {capture.viewport.height} · {new Date(capture.capturedAt).toLocaleTimeString()}</small>
+      <h3>{data.notes?(index===0?t("赤入れ"):t("現在の表示")):data.responsive?(index===0?t("PC"):t("スマホ")):data.versions?.length ? index === 0 ? t("左の版") : t("右の版") : index === 0 ? t("変更前（保存した基準）") : t("変更後（現在）")}<small>{capture.viewport.width} × {capture.viewport.height} · {new Date(capture.capturedAt).toLocaleTimeString()}</small>
         {capture.pdf?.page !== undefined && capture.pdf.zoom !== undefined && <small>{t("{value0}ページ · {value1}%", { value0: capture.pdf.page, value1: Math.round(capture.pdf.zoom * 100) })}</small>}</h3>
       <div className="visual-comparison-scroll" onScroll={(event) => {
         const other = panes.current[index === 0 ? 1 : 0]; if (!other) return;
@@ -101,7 +118,7 @@ export function VisualComparison({ data: initial, onClose }: { data: VisualCompa
       }} ref={(node) => { panes.current[index] = node; }}>
         <div className="visual-comparison-canvas" style={{ width: original ? capture.width : "100%" }}>
           <img alt={index === 0 ? t("変更前のプレビュー") : t("変更後のプレビュー")} draggable={false} src={capture.image} />
-          {highlight && data.regions?.map((region, regionIndex) => <span aria-hidden="true" className="visual-diff-region" data-testid="visual-diff-region" key={regionIndex}
+          {highlight && data.regions?.map((region, i) => <span aria-hidden="true" className="visual-diff-region" data-testid="visual-diff-region" key={i} data-current={regionIndex===i || undefined}
             style={{ left: `${region.x / data.before.width * 100}%`, top: `${region.y / data.before.height * 100}%`, width: `${region.width / data.before.width * 100}%`, height: `${region.height / data.before.height * 100}%` }} />)}
         </div>
       </div>

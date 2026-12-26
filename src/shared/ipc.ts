@@ -1,12 +1,14 @@
 export const IPC_CHANNELS = {
   previewRequest: "cockpit:preview-request",
   previewChanged: "cockpit:preview-changed",
+  inspectDesk: "cockpit:inspect-desk",
   appVersion: "cockpit:app-version",
   bootstrap: "cockpit:bootstrap",
   clipboardRead: "cockpit:clipboard-read",
   clipboardWriteText: "cockpit:clipboard-write-text",
   diagnosticLog: "cockpit:diagnostic-log",
   gpuRecovered: "cockpit:gpu-recovered",
+  notificationSelect: "cockpit:notification-select",
   notification: "cockpit:notification",
   openExternalWebLink: "cockpit:open-external-web-link",
   projectDirectoryPick: "cockpit:project-directory-pick",
@@ -32,6 +34,7 @@ export type ClipboardPasteResult =
     }
   | {
       kind: "image" | "text";
+      thumbnail?:string;
       text: string;
     };
 

@@ -64,6 +64,13 @@ test("Codex history uses Enter confirmation only with all live picker landmarks"
   const enter = keyEvent({ key: "Enter", code: "Enter", keyCode: 13 });
   assert.equal(getCodexHistoryPickerSubmitSequence(enter, "codex resume", lines), "\r");
   assert.equal(getCodexHistoryPickerSubmitSequence({ ...enter, shiftKey: true }, "codex", lines), "\r");
+  for (const filter of ["Filter: Cwd All  Status: Active Archived", "Filter:\u00a0Cwd\u00a0 Active Sort: Updated", "Filter: All Archived Sort: Created"]) {
+    const filtered = [lines[0], filter, "Search: QA", "enter resume   ctrl+a archive   esc clear   ctrl+c quit   tab focus"];
+    assert.equal(getCodexHistoryPickerSubmitSequence(enter, "codex resume", filtered), "\r");
+    const compact=[lines[0],filter,"enter resume   ctrl+a archive   esc new   ctrl+c quit"];
+    assert.equal(getCodexHistoryPickerSubmitSequence(enter,"codex resume",compact),"\r");
+    assert.equal(getCodexHistoryPickerSubmitSequence(enter,"codex",[lines[0],"Filter: Cwd",compact[2]]),undefined);
+  }
   for (const partial of [lines.slice(0, 2), lines.slice(1), [lines[0], lines[2]], ["› Explain resume", "enter resume"]]) assert.equal(getCodexHistoryPickerSubmitSequence(enter, "codex", partial), undefined);
   assert.equal(getCodexHistoryPickerSubmitSequence(enter, "claude", lines), undefined);
 });

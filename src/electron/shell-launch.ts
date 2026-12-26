@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { join, posix } from "node:path";
+import { delimiter, isAbsolute, join, posix } from "node:path";
 
 export function getShellLaunch(
   platform = process.platform,
@@ -31,4 +32,28 @@ export function getShellLaunch(
       ...(environment.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(":"),
     ].filter(Boolean))].join(":"),
   };
+}
+
+/** Only on explicit launch or request. No CLI execution or sign-in. */
+export async function cliPath(command:"agy"|"gemini"|"claude"|"codex", path:string, local=process.env.LOCALAPPDATA) {
+  const directories = path.split(delimiter).filter(Boolean);
+  if (process.platform==="win32" && local && command==="agy") directories.push(join(local,"agy","bin"));
+  const suffixes = process.platform==="win32" ? [".exe",".cmd"] : [""];
+  for (const dir of directories) {
+    if (!isAbsolute(dir) || dir.startsWith("\\\\")) continue;
+    for (const suffix of suffixes) {
+      try {
+        if ((await stat(join(dir,command+suffix))).isFile()) return directories.join(delimiter);
+      } catch { /* unavailable PATH entry */ }
+    }
+  }
+  return undefined;
+}
+
+export const googlePath=cliPath;
+
+export async function detectClis(){
+  const {path}=getShellLaunch();
+  const tools=["codex","claude","gemini","agy"] as const;
+  return Promise.all(tools.map(async name=>({name,found:!!await cliPath(name,path)})));
 }

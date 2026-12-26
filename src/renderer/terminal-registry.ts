@@ -6,6 +6,7 @@ import { Terminal } from "@xterm/xterm";
 import { t } from "../shared/i18n";
 import { isPrimaryShortcut } from "../shared/platform";
 
+import { isPreviewContextFile,screenDocuments } from "../shared/preview-paths";
 import type { WebglAddon } from "@xterm/addon-webgl";
 
 import {
@@ -13,6 +14,7 @@ import {
   DIAGNOSTIC_CATEGORIES,
   summarizeDiagnosticInput,
   DIAGNOSTIC_LOGGING,
+  TRACE_TERMINAL_INPUT,
   formatDiagnosticMessage,
 } from "../shared/diagnostics";
 import { shouldAvoidWebgl } from "../shared/gpu-fallback";
@@ -220,7 +222,13 @@ function logRendererDiagnostic(
   category: string,
   fields: Record<string, unknown>,
 ): void {
-  if (!DIAGNOSTIC_LOGGING) {
+  if (!DIAGNOSTIC_LOGGING || (!TRACE_TERMINAL_INPUT && (
+    category === DIAGNOSTIC_CATEGORIES.terminalKeydown ||
+    category === DIAGNOSTIC_CATEGORIES.terminalKeyTranslation ||
+    category === DIAGNOSTIC_CATEGORIES.terminalWriteSession ||
+    category === DIAGNOSTIC_CATEGORIES.terminalComposition ||
+    category === DIAGNOSTIC_CATEGORIES.terminalFit
+  ))) {
     return;
   }
 
@@ -288,10 +296,23 @@ class TerminalController {
   private readonly fitAddon = new FitAddon();
   private readonly searchAddon = new SearchAddon();
   private readonly terminal: Terminal;
+  private pendingText = false;
+  private get edited() {return this.pendingText;}
+  private set edited(value:boolean) {
+    if (value===this.pendingText) return;
+    this.pendingText=value;
+    window.dispatchEvent(new window.Event("cockpit-input-change"));
+  }
   private readonly linkMouse = new TerminalLinkMouse((data) => {
+    if (data === "\r" || data === "\x03") this.edited = false;
+    else if (data.startsWith("\x1b[200~") || data === "\x1b[A" || data === "\x1b[B" ||
+      (data.length && !data.startsWith("\x1b") && data.trim().length)) this.edited = true;
     cockpitApi.writeSession({ data, sessionId: this.sessionId });
   });
 
+  setHistoryLimit(limit: number): void {
+    if (this.terminal.options.scrollback !== limit) this.terminal.options.scrollback = limit;
+  }
   constructor(readonly sessionId: string) {
     this.terminal = new Terminal({
       // terminal.unicode（文字幅の版の切り替え）は提案中APIのため有効化が必要
@@ -302,7 +323,7 @@ class TerminalController {
       fontFamily:
         // 丸数字＋空白は既存の2セルを使う。その他の記号は従来の半角字形。
         `"${circledFontFamily}", "JetBrains Mono", "Cascadia Code", "Cascadia Mono", "Cockpit Symbols", Consolas, monospace`,
-      fontSize: 13,
+      fontSize: terminalRegistry.defaultFontSize,
       // Joined headings have two cells; unjoined ambiguous glyphs must stay
       // inside one cell in WebGL. xterm excludes emoji from this rescaling.
       rescaleOverlappingGlyphs: true,
@@ -332,7 +353,7 @@ class TerminalController {
       // claude/codex のシンタックスハイライトが低コントラストと判定され、文字色が
       // 白/グレーに丸められて「色が消えた」ように見える。ターミナルでは補正しない。
       minimumContrastRatio: 1,
-      scrollback: 10_000,
+      scrollback: terminalRegistry.historyLimit,
       theme: {
         background: "#0b0d10",
         black: "#171a20",
@@ -355,6 +376,43 @@ class TerminalController {
         selectionBackground: "#f5a62333",
         white: "#e6e9ef",
         yellow: "#eab308",
+      },
+    });
+    // Resolve local files only on a deliberate click. Map UTF-16 offsets back
+    // to terminal cells so wide Japanese and combining characters stay aligned.
+    if (cockpitApi.preview) this.terminal.registerLinkProvider({
+      provideLinks: (y, done) => {
+        const buffer=this.terminal.buffer.active;
+        const row=buffer.getLine(y-1);
+        const visibleRow=y-1-buffer.viewportY;
+        if(!row || visibleRow<0 || visibleRow>=this.terminal.rows) return done(undefined);
+        // Codex also wraps with explicit newlines. Use the same bounded text
+        // as double-click, but underline only the glyphs on the requested row.
+        const {text,rowStart,rowEnd}=this.screenText(visibleRow);
+        if(rowStart>=rowEnd || !text.includes(".")) return done(undefined);
+        const links=screenDocuments(text).flatMap(link=>{
+          let from=Math.max(rowStart,link.start), to=Math.min(rowEnd,link.end);
+          while(from<to && !text[from].trim()) from++;
+          while(to>from && !text[to-1].trim()) to--;
+          if(from>=to) return [];
+          let offset=rowStart, left=0, right=0;
+          for(let col=0;col<row.length && offset<to;col++){
+            const cell=row.getCell(col);
+            if(!cell?.getWidth()) continue;
+            offset+=cell.getChars().length || 1;
+            if(offset<=from) continue;
+            if(!left) left=col+1;
+            right=col+cell.getWidth();
+          }
+          if(!left) return [];
+          return [{text:text.slice(from,to),range:{start:{x:left,y},end:{x:right,y}},activate:(event:globalThis.MouseEvent)=>{
+            if(!this.linkMouse.shouldActivate(event)) return;
+            // Output may have changed since hover. Never open a stale suffix.
+            const current=this.documentAt(event);
+            if(current?.path===link.path) this.previewFile(current.path,event.detail===1,current.attachment);
+          }}];
+        });
+        done(links);
       },
     });
     this.terminal.loadAddon(this.fitAddon);
@@ -385,6 +443,10 @@ class TerminalController {
       this.handleCustomKeyEvent(event),
     );
     this.terminal.onData((data) => {
+      if (!TRACE_TERMINAL_INPUT) {
+        this.linkMouse.forward(data);
+        return;
+      }
       const payload = summarizeDiagnosticInput(data);
       const eventId = this.activeKeydownEventId ?? null;
       logRendererDiagnostic(
@@ -412,7 +474,7 @@ class TerminalController {
   }
 
   private handleDiagnosticKeydown = (event: KeyboardEvent): void => {
-    if (event.target !== this.terminal.textarea) {
+    if (!TRACE_TERMINAL_INPUT || event.target !== this.terminal.textarea) {
       return;
     }
 
@@ -641,6 +703,7 @@ class TerminalController {
         source: "handleLineFeedKey",
       },
     );
+    if (sequence === "\r") this.edited = false;
     cockpitApi.writeSession({
       data: sequence,
       sessionId: this.sessionId,
@@ -671,6 +734,16 @@ class TerminalController {
       return;
     }
     this.terminal.paste(result.text);
+    if(result.kind==="image" && result.thumbnail && this.attachedHost?.clientWidth){
+      const host=this.attachedHost;
+      host.querySelector(".clipboard-thumb")?.remove();
+      const thumb=document.createElement("img");
+      thumb.alt=t("貼り付けた画像");
+      thumb.className="clipboard-thumb";
+      thumb.src=result.thumbnail;
+      host.append(thumb);
+      window.setTimeout(()=>thumb.remove(),2200);
+    }
   }
 
   private handleContextMenu = (event: InstanceType<typeof window.MouseEvent>): void => {
@@ -922,7 +995,27 @@ class TerminalController {
     });
   }
 
+  private releaseGpu?: number;
+  setPaneVisible(visible:boolean):void {
+    window.clearTimeout(this.releaseGpu);
+    this.releaseGpu=undefined;
+    if(visible) {
+      this.scheduleWebglInitialization();
+    } else if(this.webglAddon || this.webglInitializationPending) {
+      // Preserve the PTY, scrollback and composition. Only retire the GPU renderer.
+      this.releaseGpu=window.setTimeout(()=>{
+        this.releaseGpu=undefined;
+        if(this.disposed || !this.webglAddon || !this.attachedHost?.closest("[hidden]")) return;
+        const addon=this.webglAddon;
+        this.webglAddon=undefined;
+        addon.dispose();
+        this.webglLoadAttempted=false;
+      },90000);
+    }
+  }
+
   private scheduleWebglInitialization(): void {
+    if(this.attachedHost?.closest("[hidden]")) return;
     // 切り分け用の逃がし弁。GPU/ドライバ側の問題で WebGL 描画が壊れた場合に、
     // 再ビルドせず DOM レンダラへ退避して比較できるようにする。
     // 既定は従来どおり WebGL 有効（キー未設定なら何も変わらない）。
@@ -1015,6 +1108,10 @@ class TerminalController {
     try {
       const { WebglAddon: WebglAddonConstructor } =
         await import("@xterm/addon-webgl");
+      if (this.disposed || this.attachedHost!==host || host.closest("[hidden]")) {
+        this.webglLoadAttempted=false;
+        return;
+      }
       webglAddon = new WebglAddonConstructor();
       webglAddon.onContextLoss(() => {
         logRendererDiagnostic(
@@ -1688,11 +1785,117 @@ class TerminalController {
   /** Explicit alternative to Ctrl+C in copy mode. The CLI owns cancellation. */
   cancelInput(): void {
     this.pendingImeEnterSuppression = false;
+    this.edited = false;
     cockpitApi.writeSession({ data: "\x03", sessionId: this.sessionId });
     this.focus();
   }
 
-  /** このペインの CLI を覚える。改行シーケンスの選択に使う。 */
+  get lastOutput() { return this.lastOutputAfterBootstrapAt; }
+  private lastPreview?:{path:string;at:number};
+  private previewFile(path:string,firstClick=false,attachment=false){
+    // xterm link activation and the DOM double-click can describe one gesture.
+    // A new first click always starts a new request, even on the same name.
+    const at=Date.now();
+    if(!firstClick && this.lastPreview?.path===path && at-this.lastPreview.at<500) return;
+    this.lastPreview=firstClick?{path,at}:undefined;
+    window.dispatchEvent(new window.CustomEvent("cockpit-preview-file",{detail:{sessionId:this.sessionId,path,attachment}}));
+  }
+
+  // Read only a bounded portion of the visible buffer, never the scrollback log.
+  private screenText(row?:number,column?:number){
+    const buffer=this.terminal.buffer.active;
+    const first=Math.max(0,(row??this.terminal.rows)-(row===undefined?100:10));
+    const last=row===undefined?this.terminal.rows:Math.min(this.terminal.rows,row+11);
+    let text="",hit=-1,rowStart=0,rowEnd=0;
+    for(let y=first;y<last;y++){
+      const line=buffer.getLine(buffer.viewportY+y);
+      if(!line) break;
+      if(y>first && !line.isWrapped) text+="\n";
+      const content=line.translateToString(true);
+      if(y===row){ rowStart=text.length; rowEnd=rowStart+content.length; }
+      if(y===row && column!==undefined){
+        const x=line.getCell(column)?.getWidth()===0?column-1:column;
+        const offset=x<=0?0:line.translateToString(false,0,x).length;
+        if(offset<content.length && content[offset].trim()) hit=text.length+offset;
+      }
+      text+=content;
+    }
+    return {text,hit,rowStart,rowEnd};
+  }
+
+  private documentAt(event:globalThis.MouseEvent){
+    const rect=this.attachedHost?.querySelector(".xterm-screen")?.getBoundingClientRect();
+    if(!rect?.width || !rect.height) return;
+    const x=Math.floor((event.clientX-rect.left)*this.terminal.cols/rect.width);
+    const y=Math.floor((event.clientY-rect.top)*this.terminal.rows/rect.height);
+    if(x<0 || y<0 || x>=this.terminal.cols || y>=this.terminal.rows) return;
+    const {text,hit}=this.screenText(y,x);
+    if(hit<0) return;
+    return screenDocuments(text).find(link=>hit>=link.start && hit<link.end);
+  }
+
+  openDocumentAt(event:globalThis.MouseEvent){
+    if(!cockpitApi.preview || this.disposed || event.button!==0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const found=this.documentAt(event);
+    if(found) this.previewFile(found.path,false,found.attachment);
+    this.lastPreview=undefined;
+  }
+
+  diagnose(){
+    const {text}=this.screenText();
+    const warnings:string[]=[];
+    if(/(?:mcp.{0,100}(?:failed|error|timeout|unavailable|timed out)|failed to (?:start|connect).{0,40}mcp)/iu.test(text))
+      warnings.push(t("MCPの起動・接続警告があります。対象ツールの認証と起動状態を確認してください。"));
+    if(/stream disconnected|reconnecting\.\.\.|connection (?:reset|refused)|network error|websocket.{0,40}failed/iu.test(text))
+      warnings.push(t("再接続の表示があります。処理の重複を避けるため再送前に応答を確認してください。"));
+    if(/rate limit exceeded|usage limit|too many requests/iu.test(text))
+      warnings.push(t("利用上限の表示があります。再開可能な時刻を確認してください。"));
+    return warnings;
+  }
+
+  visibleDocuments(){
+    const {text}=this.screenText();
+    const documents=new Map<string,string|undefined>();
+    const attachments=new Set<string>();
+    for(const {path,title,attachment} of screenDocuments(text)){
+      if(attachment) attachments.add(path);
+      if(!isPreviewContextFile(path)) documents.set(path,title??documents.get(path));
+    }
+    return [...documents].slice(-12).map(([path,title])=>({path,title,attachment:attachments.has(path)}));
+  }
+
+  private customFontSize = false;
+  get fontSize(){return this.terminal.options.fontSize ?? terminalRegistry.defaultFontSize;}
+  applyDefaultFontSize() {
+    if (!this.customFontSize) this.setFontSize(terminalRegistry.defaultFontSize);
+  }
+  setFontSize(value:number){
+    if(this.disposed || value<10 || value>24 || !Number.isInteger(value)) return;
+    this.customFontSize = value !== terminalRegistry.defaultFontSize;
+    if (this.fontSize === value) return;
+    this.terminal.options.fontSize=value;
+    if(this.attachedHost && this.attachedHost.clientWidth) this.fit(this.attachedHost,true);
+  }
+  get hasDraft(): boolean { return this.edited; }
+
+  readyForDraft(): boolean {
+    if (!this.lastOutputAfterBootstrapAt || this.edited || this.disposed ||
+        !this.terminal.modes.bracketedPasteMode || Date.now()-this.lastOutputAfterBootstrapAt < 800) return false;
+    const buffer = this.terminal.buffer.active;
+    const lines = Array.from({length:Math.min(24,this.terminal.rows)},(_,i)=>
+      buffer.getLine(buffer.baseY+this.terminal.rows-1-i)?.translateToString(true).slice(0,500) ?? "");
+    if (lines.some(line=>/esc to interrupt|allow once|yes, proceed|resume a previous|trust this|do you want to|accept edits\?/iu.test(line))) return false;
+    const prompt = lines.findIndex(line=>/^\s*[❯›](?:\s|$)/u.test(line));
+    return prompt>=0 && prompt<10 && isCliInitialPromptReady(this.command,lines);
+  }
+
+  pasteDraft(text:string): boolean {
+    if (this.disposed || this.edited || !text.trim() || /[\p{Cc}]/u.test(text.replace(/\n/gu, ""))) return false;
+    if (text.includes("\n") && !this.terminal.modes.bracketedPasteMode) return false;
+    this.terminal.paste(text);
+    return true;
+  }
+
   setCommand(command: string): void {
     this.command = command;
     this.circledInput?.refresh();
@@ -1815,6 +2018,7 @@ class TerminalController {
     );
     this.lineFeedHost = undefined;
     this.terminal.element?.remove();
+    window.clearTimeout(this.releaseGpu);
     this.webglAddon?.dispose();
     this.terminal.dispose();
   }
@@ -1837,6 +2041,7 @@ class TerminalController {
    * 呼べるようにして、発生時に手動でも自動でも回復させる。
    */
   redraw(): void {
+    if (!this.attachedHost?.isConnected || this.attachedHost.closest("[hidden]")) return;
     const redrawAt = window.performance.now();
     const secondsSincePreviousRedraw =
       this.lastRedrawAt === undefined
@@ -1868,6 +2073,17 @@ class TerminalRegistry {
    * 割り当てのまま残る。
    */
   private enterRole: TerminalEnterRole = "submit";
+  defaultFontSize = 13;
+  setDefaultFontSize(value: number) {
+    if (value === this.defaultFontSize || !Number.isInteger(value) || value < 10 || value > 24) return;
+    this.defaultFontSize = value;
+    for (const controller of this.controllers.values()) controller.applyDefaultFontSize();
+  }
+  historyLimit = 10_000;
+  setShortHistory(short: boolean): void {
+    this.historyLimit = short ? 2000 : 10_000;
+    for (const controller of this.controllers.values()) controller.setHistoryLimit(this.historyLimit);
+  }
   private ctrlCCopies = false;
   private readonly inputErrorListeners = new Set<(message: string) => void>();
 
@@ -2097,6 +2313,11 @@ class TerminalRegistry {
       controller.redraw();
     }
   }
+
+  visibleDocuments(id:string){return this.controllers.get(id)?.visibleDocuments()??[];}
+  inputPending(id:string) { return this.controllers.get(id)?.hasDraft ?? false; }
+  diagnose(id:string) { return this.controllers.get(id)?.diagnose() ?? []; }
+  lastOutput(id:string) { return this.controllers.get(id)?.lastOutput; }
 
   ensure(sessionId: string, command?: string): TerminalController {
     const existing = this.controllers.get(sessionId);

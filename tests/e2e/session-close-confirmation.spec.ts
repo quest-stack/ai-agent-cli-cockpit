@@ -107,10 +107,12 @@ for (const status of ["exited", "error"] as const) {
     await setStatus(status);
     const row = page.getByTestId(`session-row-${sessionId}`);
     await row.hover();
+    expect(await kills()).toEqual([]);
     await row.getByRole("button", { name: "一覧から除去" }).click();
     await expect(row).toHaveCount(0);
     await expect(page.getByRole("dialog")).toHaveCount(0);
-    expect(await kills()).toEqual([]);
+    // A shell may have exited while its Windows job still owns child processes.
+    expect(await kills()).toEqual([sessionId]);
   });
 }
 

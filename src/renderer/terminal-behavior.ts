@@ -229,8 +229,8 @@ export function getCodexHistoryPickerSubmitSequence(event: TerminalKeyEvent, com
     !(event.key === "Enter" || TERMINAL_ENTER_CODES.has(event.code)) ||
     event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event)) return undefined;
   const header = lines.some(line => /^\s*Resume (?:a previous )?session\s*$/iu.test(line));
-  const filters = lines.some(line => /^\s*Filter:\s+(?:Cwd|All)\b.*\bStatus:/iu.test(line));
-  const actions = lines.some(line => /\benter\s+resume\b/iu.test(line) && /\besc\s+start\s+new\b/iu.test(line));
+  const filters = lines.some(line => /^\s*Filter:\s*(?:Cwd|All)\b.*(?:\bStatus:|\b(?:Active|Archived)\s+Sort:)/iu.test(line));
+  const actions = lines.some(line => /\benter\s+resume\b/iu.test(line) && /\besc\s+(?:(?:start\s+)?new|clear)\b/iu.test(line));
   return header && filters && actions ? TERMINAL_SUBMIT_SEQUENCE : undefined;
 }
 

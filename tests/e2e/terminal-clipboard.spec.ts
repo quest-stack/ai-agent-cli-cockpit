@@ -32,9 +32,13 @@ const test = base.extend<{ cockpit: ClipboardFixture }>({
     const workspace = createDefaultWorkspace();
     workspace.settings.tourCompleted = true;
     workspace.settings.notificationsEnabled = false;
+    if(testInfo.title.startsWith("handoff review")) workspace.settings.modernUI=true;
     workspace.recent = [
       { command: "codex resume", cwd: "C:/work/project", projectName: "project", title: "Clipboard investigation", lastUsedAt: 2 },
+      { command: "codex", cwd: "C:/work/project", projectName: "project", title: "Clipboard investigation", lastUsedAt: 1 },
       { command: "claude --continue", cwd: "C:/work/project", projectName: "project", title: "入力操作の改善", lastUsedAt: 1 },
+      { command: "codex", cwd: "C:/work/project", projectName: "project", title: "見積書の確認", lastUsedAt: 1,
+        sessionId:"saved-test",conversation:{cli:"codex",id:"11111111-1111-4111-8111-111111111111"} },
     ];
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, "session.json"), JSON.stringify(workspace), "utf8");
@@ -106,7 +110,7 @@ const test = base.extend<{ cockpit: ClipboardFixture }>({
           await launcher.getByRole("combobox", { name: ui("プロジェクト") }).fill(resolve(process.cwd()));
           await launcher.getByTestId(`cli-option-${command}`).check();
           await launcher.getByLabel(ui("セッション名")).fill("Clipboard test");
-          await launcher.getByRole("button", { name: /Start Session/u }).click();
+          await launcher.locator(".start-button").click();
           const terminal = page.getByTestId(/^terminal-/u).filter({ visible: true });
           await expect(terminal.locator(".xterm-helper-textarea")).toBeAttached();
           const id = (await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
@@ -122,6 +126,36 @@ const test = base.extend<{ cockpit: ClipboardFixture }>({
       await app.close();
     }
   },
+});
+
+test("handoff review drafts a file path for the other AI without sending",async({cockpit},info)=>{
+  const {page}=cockpit;
+  const id=await cockpit.start();
+  await page.getByTestId("session-row-"+id).click({button:"right"});
+  await page.getByTestId("session-menu").getByText("同じフォルダでClaude Codeを起動").click();
+  await expect.poll(async()=> (await cockpit.spawned()).map(item=>item.command)).toEqual(["codex","claude"]);
+  const recipient=(await cockpit.spawned())[1].id;
+  await cockpit.send(recipient,"\r\nstream disconnected\r\n");
+  const toggle=page.locator("[data-active-tab-panel]").getByTestId("preview-toggle");
+  if(await toggle.getAttribute("aria-expanded")==="false") await toggle.click();
+  await page.getByRole("button",{name:"プレビュー対象を追加",exact:true}).click();
+  await page.getByLabel("localhostのURLまたはファイルパス").fill(resolve("README.md"));
+  await page.getByRole("button",{name:"プレビューを開く",exact:true}).click();
+  await expect(page.getByRole("dialog",{name:"ファイル・URLを追加"})).toHaveCount(0);
+  await page.getByTestId("desk-open").click();
+  const desk=page.getByTestId("desk");
+  await desk.getByText("別の作業に下書きをコピー",{exact:true}).click();
+  await desk.getByLabel("資料のパスを添える").selectOption({index:1});
+  await desk.getByLabel("引き継ぎ先").selectOption({index:1});
+  if(!process.env.COCKPIT_PACKAGED_EXECUTABLE) await page.screenshot({path:info.outputPath("handoff.png")});
+  await desk.getByRole("button",{name:"レビュー依頼を下書き"}).click();
+  await expect(desk.getByLabel("下書き",{exact:true})).toHaveValue(/変更は加えず[\s\S]*README\.md/u);
+  await desk.getByRole("button",{name:/引き継ぎ元/u}).click();
+  await expect(desk.getByLabel("下書き",{exact:true})).toHaveValue("");
+  expect((await cockpit.calls()).written).toEqual([]);
+  await desk.getByRole("button",{name:"使用量・Chrome診断"}).click();
+  await desk.getByText("この端末の通信・MCP警告を確認").click();
+  await expect(desk.getByText(/再接続の表示があります/u)).toBeVisible();
 });
 
 for (const method of ["selection", "held-backspace"] as const) {
@@ -157,8 +191,10 @@ for (const method of ["selection", "held-backspace"] as const) {
 test("Codex image paste sends one path without a native Ctrl+V", async ({ cockpit }) => {
   const id = await cockpit.start();
   const path = "C:/Temp/cockpit-paste-test.png";
-  await cockpit.clipboard({ kind: "image", text: path });
+  await cockpit.clipboard({ kind: "image", text: path,thumbnail:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" });
   await cockpit.page.keyboard.press("Control+v");
+  await expect(cockpit.page.locator(".clipboard-thumb")).toHaveCount(1);
+  await expect(cockpit.page.locator(".clipboard-thumb")).toHaveCount(0);
   await expect.poll(cockpit.calls).toEqual({ copied: [], reads: 1, written: [{ sessionId: id, data: path }] });
 });
 
@@ -287,6 +323,7 @@ async function ctrlCSetting(page: Page) {
   const toggle = page.getByTestId("ctrl-c-toggle");
   if (!(await toggle.isVisible())) {
     await page.getByRole("button", { name: ui("設定"), exact: true }).click();
+    await page.getByTestId("settings-keys").click();
   }
   return toggle;
 }
@@ -294,6 +331,7 @@ async function ctrlCSetting(page: Page) {
 test("copy mode copies the selection without interrupting", async ({ cockpit }) => {
   await cockpit.start();
   await (await ctrlCSetting(cockpit.page)).check();
+  await cockpit.page.keyboard.press("Escape");
   await selectWord(cockpit.page);
   await cockpit.page.keyboard.press("Control+c");
   await expect.poll(cockpit.calls).toEqual({ copied: ["COPY"], reads: 0, written: [] });
@@ -302,9 +340,11 @@ test("copy mode copies the selection without interrupting", async ({ cockpit }) 
 test("copy mode prevents unselected Ctrl+C and turning it off restores interrupt", async ({ cockpit }) => {
   const id = await cockpit.start();
   await (await ctrlCSetting(cockpit.page)).check();
+  await cockpit.page.keyboard.press("Escape");
   await cockpit.page.locator(".xterm-helper-textarea").focus();
   await cockpit.page.keyboard.press("Control+c");
   await (await ctrlCSetting(cockpit.page)).uncheck();
+  await cockpit.page.keyboard.press("Escape");
   await cockpit.page.locator(".xterm-helper-textarea").focus();
   await cockpit.page.keyboard.press("Control+c");
   await expect.poll(cockpit.calls).toEqual({ copied: [], reads: 0, written: [{ sessionId: id, data: "\x03" }] });
@@ -328,6 +368,7 @@ for (const command of ["claude", "codex", "powershell"]) {
   test(`explicit cancel sends one Ctrl+C to ${command} while copy mode stays on`, async ({ cockpit }) => {
     const id = await cockpit.start(command);
     await (await ctrlCSetting(cockpit.page)).check();
+    await cockpit.page.keyboard.press("Escape");
     const input = cockpit.page.locator(".xterm-helper-textarea");
     await input.focus();
     await cockpit.page.keyboard.press("Control+c");
@@ -400,11 +441,46 @@ for (const [index, cli, resume] of [[0, "codex", "codex resume"], [1, "claude", 
   });
 }
 
+test("recent active conversation returns to the original pane without another spawn", async ({ cockpit }) => {
+  const sessionId = await cockpit.start();
+  const conversation = { cli: "codex", id: "33333333-3333-4333-8333-333333333333" };
+  await cockpit.app.evaluate(({ BrowserWindow }, payload) => {
+    BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-status", payload);
+  }, { sessionId, status: "idle", conversation });
+  await expect.poll(async () => (await cockpit.saved()).recent[0]?.conversation).toEqual(conversation);
+  await cockpit.page.keyboard.press("Control+Shift+t");
+  const back = cockpit.page.getByTestId("recent-direct-0").filter({ visible: true });
+  await expect(back).toHaveText(ui("作業に戻る"));
+  await back.click();
+  await expect(cockpit.page.getByTestId("terminal-" + sessionId)).toBeVisible();
+  expect(await cockpit.spawned()).toHaveLength(1);
+});
+
+test("recent search finds an older conversation without opening a new session on Enter", async ({cockpit})=>{
+  await cockpit.page.getByRole("button",{name:ui("履歴を検索"),exact:true}).click();
+  const field=cockpit.page.getByRole("searchbox",{name:ui("起動履歴を検索")});
+  await field.fill("見積書");
+  await field.press("Enter");
+  await expect(cockpit.page.locator(".recent-entry")).toHaveCount(1);
+  expect(await cockpit.spawned()).toHaveLength(0);
+  await cockpit.page.getByTestId("recent-direct-0").click();
+  await expect.poll(async()=>(await cockpit.spawned())[0]?.conversation?.id).toBe("11111111-1111-4111-8111-111111111111");
+});
+
+test("recent exact resume uses its recorded ID and never guesses by folder or title", async ({cockpit})=>{
+  await expect(cockpit.page.locator(".recent-entry")).toHaveCount(3);
+  await expect(cockpit.page.getByTestId("recent-direct-0")).toHaveCount(0);
+  await cockpit.page.getByTestId("recent-direct-2").click();
+  await expect.poll(async()=>await cockpit.spawned()).toMatchObject([{command:"codex",cwd:"C:/work/project",
+    restoreConversation:true,conversation:{cli:"codex",id:"11111111-1111-4111-8111-111111111111"}}]);
+});
+
 test("recent cards prioritize session names at desktop and narrow widths", async ({ cockpit }, testInfo) => {
   const { page } = cockpit;
-  const cards = page.locator(".recent-item");
+  const cards = page.locator(".recent-caption");
   await expect(cards.first().locator("span")).toHaveText("Clipboard investigation");
-  await expect(cards.first().locator("small")).toHaveText("project");
+  await expect(page.locator(".recent-heading small")).toHaveText("project");
+  await expect(cards.locator("small")).toHaveCount(0);
   for (const width of [1440, 390]) {
     await cockpit.app.evaluate(({ BrowserWindow }, width) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -418,7 +494,7 @@ test("recent cards prioritize session names at desktop and narrow widths", async
     }
     await expect(page.getByRole("button", { name: ui("設定"), exact: true })).toBeVisible();
     await expect(await ctrlCSetting(page)).toBeVisible();
-    await page.getByRole("button", { name: ui("設定"), exact: true }).click();
+    await page.keyboard.press("Escape");
     await expect(cards.nth(1).locator("span")).toHaveText("入力操作の改善");
     await page.getByTestId("cli-option-codex").check();
     await expect(page.getByTestId("cli-option-codex")).toBeChecked();

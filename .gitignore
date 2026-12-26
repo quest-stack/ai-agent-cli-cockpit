@@ -15,3 +15,6 @@ docs/連絡下書き_*
 
 # 撮影スクリプトが過去に使っていた作業場所（現在はドライブ直下を使う）
 .screenshot-stage/
+
+# Windows PowerShell cache created during isolated test runs
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache

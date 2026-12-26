@@ -120,7 +120,7 @@ test("the real TUI's history-to-thread handover permits overlapping authenticate
   writeFileSync(helper, `
     let header='';let upgraded=false;
     process.stdin.on('data',chunk=>{
-      if(upgraded)return;
+      if(upgraded){ process.stdout.write(chunk); return; }
       header+=chunk;
       if(!header.includes('\\r\\n\\r\\n'))return;
       upgraded=true;
@@ -155,8 +155,67 @@ test("the real TUI's history-to-thread handover permits overlapping authenticate
     assert.equal(await connect(), 101);
     assert.equal(await connect(), 101);
     assert.equal(await connect(), 403);
+    // A completed picker releases its slot without touching the active thread.
+    const released = new Promise<void>(resolve => sockets[0].once("close", resolve));
+    sockets[0].destroy();
+    await released;
+    for (let attempt = 0; attempt < 20 && sockets.length === 4; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      await connect();
+    }
+    assert.equal(sockets.length, 5);
+    assert.equal(sockets[1].destroyed, false);
+
+    // The surviving client must still receive exactly the bytes it sent,
+    // including masked frames and tool-output-sized payloads.
+    const payload = Buffer.concat(Array.from({ length: 64 }, (_, sequence) =>
+      frame({ method: "item/completed", sequence, output: "画".repeat(16000) }, true)));
+    const peer = sockets[1];
+    const received = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const timer = setTimeout(() => reject(new Error("Relay echo timed out")), 10000);
+      peer.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+        size += chunk.length;
+        if (size >= payload.length) {
+          clearTimeout(timer);
+          resolve(Buffer.concat(chunks));
+        }
+      });
+      peer.write(payload);
+    });
+    assert.ok(received.equals(payload), "relay changed bytes after sibling disconnect");
   } finally {
     for (const socket of sockets) socket.destroy();
     proxy.dispose();
   }
+});
+
+test("closing a pane during proxy startup settles the pending bootstrap", async () => {
+  const proxy = new CodexConversationProxy(() => assert.fail());
+  proxy.dispose();
+  proxy.dispose();
+  await assert.rejects(proxy.ready, /closed before startup/u);
+});
+
+test("large idle tool traffic does not hide a later resume or alter forwarded bytes", () => {
+  const found: string[] = [];
+  const observer = new CodexConversationObserver(id => found.push(id));
+  observer.server.push(upgrade);
+  const header = Buffer.alloc(10);
+  header[0] = 129;
+  header[1] = 127;
+  header.writeBigUInt64BE(4194304n, 2);
+  observer.server.push(header);
+  const chunk = Buffer.alloc(4096, 65);
+  for (let i = 0; i < 1023; i++) observer.server.push(chunk);
+  const requestFrame = frame({ id: 44, method: "thread/resume" }, true);
+  const original = Buffer.from(requestFrame);
+  observer.client.push(requestFrame);
+  assert.deepEqual(requestFrame, original);
+  const reply = frame({ id: 44, result: { thread: { id: first, ephemeral: false }, data: "日".repeat(20000) } });
+  observer.server.push(Buffer.concat([chunk, reply.subarray(0, 3)]));
+  for (let i = 3; i < reply.length; i += 71) observer.server.push(reply.subarray(i, i + 71));
+  assert.deepEqual(found, [first]);
 });

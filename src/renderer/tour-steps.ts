@@ -21,6 +21,8 @@ import { t } from "../shared/i18n";export const TOUR_STEPS = [
   },
   {
     body: [
+      t("返答のファイル名をダブルクリックすると、会話の隣に資料が開きます。"),
+      t("「画面の資料を開く」からも開けます。複数ある場合は、読みたい資料を選んでください。"),
       t("Ctrl+Shift+T で新しいタブ、Ctrl+Shift+D で左右分割します。"),
       t("Ctrl+Shift+E で上下分割、Alt+矢印でペイン間を移動できます。"),
     ],
@@ -49,6 +51,19 @@ import { t } from "../shared/i18n";export const TOUR_STEPS = [
   },
 ] as const;
 
+export const MODERN_TOUR_STEPS = [
+  ...TOUR_STEPS.slice(0,-1),
+  {
+    id:"desk", target:"desk", title:t("次の指示を準備する"),
+    body:[
+      t("「作業一覧」では、左で作業を選び、右で下書きや変更ファイルを確認できます。"),
+      t("左のセッション名を右クリックして「下書き」を選ぶと、その作業への指示を書けます。"),
+      t("作業中は終了後の貼り付けを予約できます。送信は端末で内容を確認してから自分で行います。"),
+    ],
+  },
+  TOUR_STEPS[TOUR_STEPS.length-1],
+] as const;
+
 export interface TourProgress {
   completed: boolean;
   stepIndex: number;
@@ -71,14 +86,14 @@ export function createTourProgress(): TourProgress {
 
 export function isLastTourStep(
   stepIndex: number,
-  totalSteps = TOUR_STEPS.length,
+  totalSteps: number = TOUR_STEPS.length,
 ): boolean {
   return normalizeStepIndex(stepIndex, totalSteps) === getLastStepIndex(totalSteps);
 }
 
 export function advanceTour(
   progress: TourProgress,
-  totalSteps = TOUR_STEPS.length,
+  totalSteps: number = TOUR_STEPS.length,
 ): TourProgress {
   const stepIndex = normalizeStepIndex(progress.stepIndex, totalSteps);
   if (isLastTourStep(stepIndex, totalSteps)) {
@@ -96,7 +111,7 @@ export function advanceTour(
 
 export function retreatTour(
   progress: TourProgress,
-  totalSteps = TOUR_STEPS.length,
+  totalSteps: number = TOUR_STEPS.length,
 ): TourProgress {
   return {
     completed: false,

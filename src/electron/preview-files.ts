@@ -1,11 +1,14 @@
+import { officeViewer } from "./office-viewer";
+import { imageViewer } from "./image-viewer";
 import { createReadStream } from "node:fs";
-import { copyFile, readFile, realpath, rm, stat } from "node:fs/promises";
+import { copyFile, opendir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { Readable } from "node:stream";
 
-import { localPreviewUrl } from "../shared/preview";
+import { renderOffice } from "./office-preview";
+import { localPreviewUrl, officeFile } from "../shared/preview";
 import { isPreviewContextFile } from "../shared/preview-paths";
 import { createManagedPreviewCache } from "./preview-cache";
 import type { PreviewFileCandidate, PreviewKind } from "../shared/preview";
@@ -22,19 +25,55 @@ export function previewKind(source: string): PreviewKind | null {
   if (localPreviewUrl(source)) return "web";
   const extension = extname(source).toLowerCase();
   if ([".html", ".htm"].includes(extension)) return "web";
-  if (extension === ".md") return "markdown";
+  if ([".md",".txt",".csv",".tsv"].includes(extension)) return "markdown";
   if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(extension)) return "image";
+  if (officeFile(source)) return "office";
   if (extension === ".pdf") return "pdf";
   return extension === ".mp4" ? "video" : null;
 }
 export function localFilePath(source: string): boolean {
   return isAbsolute(source) && !/^(?:\\\\|\/\/)/u.test(source) && !source.includes("\0");
 }
-export async function resolvePreviewCandidates(directory: string | undefined, paths: string[], requestedContext = false): Promise<{ files: PreviewFileCandidate[]; unresolved: boolean }> {
+// Claude may display only the attachment name. Only on a user gesture,
+// check exact names in a bounded set of local output folders. Never read bodies.
+async function imageLocations(root:string, labels:string[]):Promise<string[]> {
+  const names = labels.filter(name => /^[^./\\:\p{Cc}][^/\\:\p{Cc}]*\.(?:png|jpe?g|gif|webp)$/iu.test(name)
+    && name.length<=255 && !/[\u202a-\u202e\u2066-\u2069]/u.test(name));
+  if(!names.length) return [];
+  const normalize=(value:string)=>process.platform==="win32"?value.toLowerCase():value;
+  const wanted=new Set(names.map(normalize));
+  const found:string[]=[];
+  const folders=["img","images","output","screenshots"];
+  const tasks:string[]=[];
+  const inspect=async(folder:string,collect=false)=>{
+    const full=join(root,folder);
+    try {
+      if(relative(full,await realpath(full))!=="") return;
+      let entries=0;
+      for await(const entry of await opendir(full)){
+        if(++entries>256 || found.length>=24) break;
+        if(collect && tasks.length<48 && entry.isDirectory() && !entry.name.startsWith(".")) tasks.push(join(folder,entry.name));
+        if(entry.isFile() && wanted.has(normalize(entry.name))) found.push(join(folder,entry.name));
+      }
+    } catch { /* Missing or inaccessible output directory. */ }
+  };
+  await inspect("scratchpad",true);
+  const candidates=[...folders,...tasks.flatMap(task=>[task,join(task,"img"),join(task,"images")])];
+  for(let i=0;i<candidates.length && found.length<24;i+=4){
+    await Promise.all(candidates.slice(i,i+4).map(folder=>inspect(folder)));
+  }
+  return found.sort();
+}
+
+export async function resolvePreviewCandidates(directory: string | undefined, paths: string[], requestedContext = false, manual = false): Promise<{ files: PreviewFileCandidate[]; unresolved: boolean }> {
   const files: PreviewFileCandidate[] = []; let unresolved = false;
   let root: string | undefined;
   try { if (directory && localFilePath(directory)) root = await realpath(directory); } catch { /* No fallback to Cockpit's own working directory. */ }
-  for (const label of paths.slice(0, 12)) {
+  const missing:string[]=[];
+  const labels=paths.slice(0,12);
+  if (manual && root) labels.push(...await imageLocations(root,labels));
+  for (const label of labels) {
+    if (!manual && officeFile(label)) continue;
     const kind = previewKind(label);
     const possibleSite = !extname(label.replace(/[\\/]+$/u, "")) || /[\\/]$/u.test(label);
     if ((!kind && !possibleSite) || localPreviewUrl(label) || !requestedContext && isPreviewContextFile(label)) continue;
@@ -43,13 +82,22 @@ export async function resolvePreviewCandidates(directory: string | undefined, pa
       const expanded = /^~[\\/]/u.test(label) ? join(homedir(), ...label.slice(2).split(/[\\/]/u)) : label;
       const candidate = isAbsolute(expanded) ? expanded : resolve(root, expanded);
       if (!localFilePath(candidate) || label.split(/[\\/]/u).some((part) => part.startsWith(".") && part !== "." && part !== "..")) { unresolved = true; continue; }
-      const source = await realpath(candidate); const inside = relative(root, source);
+      const source = await realpath(candidate);
+      if (officeFile(source) && (!manual || !officeFile(label))) continue;
+      const inside = relative(root, source);
       if (!requestedContext && isPreviewContextFile(source)) continue;
-      if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)
-        || inside.split(sep).some((part) => part.startsWith("."))) { unresolved = true; continue; }
+      const outside = inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+      // Require explicit selection and an absolute or home-relative path outside the workspace.
+      // Resolve metadata only. Never infer a site root or follow a redirected path.
+      if (outside ? !manual || !kind || !localFilePath(expanded) || !localFilePath(source)
+        || relative(resolve(expanded), source) !== "" || source.split(sep).some(part => part.startsWith("."))
+        || label.split(/[\\/]/u).includes("..") || /\p{Cc}|[\u202a-\u202e\u2066-\u2069]/u.test(label)
+        || (process.platform === "win32" && !/^[a-z]:[\\/][^:]+$/iu.test(expanded))
+        : inside.split(sep).some(part => part.startsWith("."))) { unresolved = true; continue; }
       const info = await stat(source);
+      if (outside && !info.isFile()) { unresolved = true; continue; }
       let grant = info.isDirectory() ? await createGrant("discovery", source) : undefined;
-      if (!grant && kind === "web" && basename(source).toLowerCase() === "index.html") {
+      if (!outside && !grant && kind === "web" && basename(source).toLowerCase() === "index.html") {
         let siteRoot = dirname(source);
         const parent = dirname(siteRoot), parentRelative = relative(root, parent);
         if (parent !== siteRoot && parentRelative !== ".." && !parentRelative.startsWith(`..${sep}`) && !isAbsolute(parentRelative)) {
@@ -63,10 +111,12 @@ export async function resolvePreviewCandidates(directory: string | undefined, pa
       if (!grant && (!info.isFile() || !kind || previewKind(source) !== kind)) { unresolved = true; continue; }
       const fileSource = grant?.source ?? source;
       const existing = files.find((file) => file.source === fileSource && file.siteRoot === grant?.siteRoot);
-      if (!existing) files.push({ source: fileSource, label, kind: grant?.kind ?? kind!, ...(grant ? { siteRoot: grant.siteRoot } : {}) });
+      if (!existing) files.push({ source: fileSource, label, ...(outside ? { outsideWorkspace: true } : {}), kind: grant?.kind ?? kind!, ...(grant ? { siteRoot: grant.siteRoot } : {}) });
       else if (!(existing.labels ?? [existing.label]).includes(label)) (existing.labels ??= [existing.label]).push(label);
-    } catch { unresolved = true; }
+    } catch { missing.push(label); }
   }
+  const normalize=(name:string)=>process.platform==="win32"?name.toLowerCase():name;
+  if(missing.some(label=>!files.some(file=>normalize(basename(file.source))===normalize(label)))) unresolved=true;
   return { files, unresolved };
 }
 export function escapeHtml(value: string): string {
@@ -113,9 +163,13 @@ export function renderMarkdown(input: string): string {
   return output.join("\n");
 }
 
-export const documentStyle = `html{color-scheme:light}body{font:15px/1.9 system-ui,sans-serif;background:#fffefa;color:#29352e;margin:0;padding:36px;overflow-wrap:anywhere}main{max-width:900px;margin:auto}h1{font-size:28px}h2{border-bottom:1px solid #dee4db;padding-bottom:8px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #dee4db;padding:9px;text-align:left}pre{background:#edf1e9;padding:16px;overflow:auto}code{font-family:monospace}blockquote{border-left:3px solid #7c9b86;margin-left:0;padding-left:16px}img{max-width:100%}video{max-width:100%;max-height:90vh}button{font:inherit;cursor:pointer}body.media{background:#11151b;color:#e6e9ef;padding:16px;text-align:center}body.media main{display:grid;min-height:90vh;place-content:center}body.media img{max-height:85vh;object-fit:contain}body.media img.zoomed{max-width:none;max-height:none}#error{color:#f5a623}`;
+export const documentStyle = `html{color-scheme:light}body{font:15px/1.9 system-ui,sans-serif;background:#fffefa;color:#29352e;margin:0;padding:36px;overflow-wrap:anywhere}main{max-width:900px;margin:auto}h1{font-size:28px}h2{border-bottom:1px solid #dee4db;padding-bottom:8px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #dee4db;padding:9px;text-align:left}pre{background:#edf1e9;padding:16px;overflow:auto}code{font-family:monospace}blockquote{border-left:3px solid #7c9b86;margin-left:0;padding-left:16px}img{max-width:100%}video{max-width:100%;max-height:90vh}button{font:inherit;cursor:pointer}body.media{background:#11151b;color:#e6e9ef;padding:16px;text-align:center}body.media main{display:grid;min-height:90vh;place-content:center}#error{color:#f5a623}`;
 
 export interface PreviewGrant {
+  sheets?:string[];
+  range?:string;
+  formulas?:string[];
+  sheet?:string;
   id: string;
   kind: PreviewKind;
   source: string;
@@ -138,6 +192,7 @@ export async function createGrant(id: string, source: string, siteRoot?: string)
     canonical = await realpath(join(canonical, "index.html"));
   }
   if (!localFilePath(canonical)) throw new Error("Invalid local file.");
+  if (officeFile(canonical) !== officeFile(source)) throw new Error("Unexpected Office target.");
   const kind = previewKind(canonical);
   if (!kind || basename(canonical).startsWith(".")) throw new Error("Unsupported preview file.");
   const stamp = await signature(canonical);
@@ -151,13 +206,16 @@ export async function createGrant(id: string, source: string, siteRoot?: string)
   }
   return { id, kind, source: canonical, root, ...(siteRoot ? { siteRoot: root } : {}), revision: 0, dependencies: new Map([[canonical, stamp]]) };
 }
-export async function cacheGrant(grant: PreviewGrant, directory: string): Promise<void> {
+export async function cacheGrant(grant: PreviewGrant, directory: string, sheet = grant.sheet, range = grant.range): Promise<void> {
   const before = await signature(grant.source);
   const limit = ["markdown", "web"].includes(grant.kind) ? 10 * 1024 * 1024 : grant.kind === "image" ? 100 * 1024 * 1024 : MAX_PREVIEW_FILE;
   if ((await stat(grant.source)).size > limit) throw new Error("Preview file is too large.");
-  const cached = join(directory, `${randomUUID()}${extname(grant.source)}`);
+  const office = officeFile(grant.source);
+  const cached = join(directory, `${randomUUID()}${office ? (grant.kind==="office"?".txt":".pdf") : extname(grant.source)}`);
   try {
-  await copyFile(grant.source, cached);
+  let book;
+  if (office) book=await renderOffice(grant.source, cached, sheet, range, grant.kind==="office");
+  else await copyFile(grant.source, cached);
   if (await signature(grant.source) !== before) throw new Error("File is still being written.");
   if (grant.kind === "pdf" || grant.kind === "video") {
     const stream = createReadStream(cached, { start: 0, end: 63 });
@@ -166,6 +224,8 @@ export async function cacheGrant(grant: PreviewGrant, directory: string): Promis
     const header = Buffer.concat(chunks);
     if (grant.kind === "pdf" ? !header.subarray(0, 5).equals(Buffer.from("%PDF-")) : !header.includes(Buffer.from("ftyp"))) throw new Error("Incomplete media file.");
   }
+  grant.sheets=book?.sheets; grant.sheet=sheet||undefined;
+  grant.range=range||undefined; grant.formulas=book?.formulas;
   grant.cached = cached;
   grant.dependencies.set(grant.source, before);
   grant.revision++;
@@ -224,11 +284,15 @@ export async function fileResponse(path: string, request: globalThis.Request, co
 
 export async function grantDocument(grant: PreviewGrant): Promise<string> {
   const media = `/${encodeURIComponent(basename(grant.source))}?asset=1&v=${grant.revision}`;
+  if(grant.kind==="office") return officeViewer(await readFile(grant.cached!,"utf8"));
   let body: string;
-  if (grant.kind === "markdown") body = renderMarkdown(new globalThis.TextDecoder("utf-8", { fatal: true }).decode(await readFile(grant.cached!)));
-  else if (grant.kind === "image") body = `<button id="fit" type="button">100% / Fit</button><p><img id="image" src="${media}"></p>`;
+  if (grant.kind === "markdown") {
+    const text = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(await readFile(grant.cached!));
+    body = extname(grant.source).toLowerCase()===".md" ? renderMarkdown(text) : "<pre>"+escapeHtml(text)+"</pre>";
+  }
+  else if (grant.kind === "image") return imageViewer(media);
   else if (grant.kind === "video") body = `<video id="video" src="${media}" controls playsinline preload="metadata"></video><p id="error"></p>`;
   else return "";
   // This isolated page has no preload or IPC. The main process uses these fixed DOM IDs to retain media position.
-  return `<!doctype html><html><head><meta charset="utf-8"><style>${documentStyle}</style></head><body class="${grant.kind === "markdown" ? "document" : "media"}"><main>${body}</main><script>document.getElementById('fit')?.addEventListener('click',()=>document.getElementById('image').classList.toggle('zoomed'));document.getElementById('video')?.addEventListener('error',()=>{document.getElementById('error').textContent='Cannot play this MP4. The codec may be unsupported.'});</script></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><style>${documentStyle}</style></head><body class="${grant.kind === "markdown" ? "document" : "media"}"><main>${body}</main><script>document.getElementById('video')?.addEventListener('error',()=>{document.getElementById('error').textContent='Cannot play this MP4. The codec may be unsupported.'});</script></body></html>`;
 }

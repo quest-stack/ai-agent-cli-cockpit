@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+- Zoom images with Ctrl + scroll (Command + scroll on Mac), or use the zoom controls and Fit.
+
+- Double-click wrapped paths to open files. For Claude Code [image] entries, Cockpit checks the recorded local attachment path first.
+- Move Preview to a separate window. Reopen a PDF in the same tab to resume at the last page viewed.
+- Resume a recorded conversation directly or open the CLI history picker.
+- When inbox requests are enabled, a request can launch Claude Code or Codex in Cockpit.
+
+- Annotate previews (alpha), draft a request and compare the result. Inspect Excel sheets, ranges and formulas. Optionally remember recent local files.
+- Read Excel cells and formulas, Word text and tables, and PowerPoint slides with desktop Office on Windows. Double-click Excel cells, Word text runs or text below PowerPoint slides and save a new copy. Reopen the copy to check calculations and layout. Closing discards unsaved edits. Print view (PDF) is optional. Confirm the location to open files outside the work folder.
+
+- **Try Sessions** offers a four-step practice tour with sample drafts, paste and queue controls, and a handoff to another sample session.
+- **Focus mode gives conversations and documents more vertical space.** Tabs and preview controls collapse. Choose Show controls to switch or compare files.
+- **Choose a default terminal text size** from 10 to 24px under Interface. Illustrated release notes now include shortcuts to the relevant settings.
+- **Settings now has five tabs.** Open the gear to adjust the interface, notifications, keys, AI and startup, or history and closing.
+- **Open files from replies.** Double-click a file name or choose Open files on screen to pick a document.
+- **Switch layouts in Settings.** The new layout shows the active session briefly when you return to Cockpit. Drag sessions in the sidebar to reorder their tabs.
+- **Prepare a draft while you wait.** In the new layout, you can queue a draft to be pasted when work finishes. You decide when to send it. You can also find documents opened in other sessions.
+- **Choose an installed Gemini CLI or Antigravity CLI** by enabling Show Google CLIs in Settings.
+- **Read about changes in the app.** Select What’s new in the title bar or revisit Release notes in Settings or Help.
+
 ## 0.2.17
 
 - **Close a split pane and its session together.** On Windows, closing a pane or tab also ends its local child processes, even if the shell has already exited. Work inside a shared Codex server is managed by that server.

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   closeTabAfterTerminatingSessions,
   getRunningSessionIdsInTab,
+  sidebarOrder,
 } from "../../src/shared/tab-lifecycle";
 
 import type {
@@ -124,4 +125,14 @@ test("an empty tab closes without a kill", async () => {
 
   assert.deepEqual(killed, []);
   assert.equal(closed, true);
+});
+
+test("sidebar follows tab order, keeps split panes together and retains unattached sessions",()=>{
+  const single:TabState={id:"other",title:"Other",activePaneId:"p",root:{type:"pane",id:"p",sessionId:"other-session"}};
+  const sessions=["other-session","session-exited","session-idle","unattached","session-busy"].map(id=>createSession(id,"idle"));
+  const first=sidebarOrder([tab,single],sessions);
+  assert.deepEqual(first.ordered.map(s=>s.id),["session-busy","session-idle","session-exited","other-session","unattached"]);
+  assert.equal(first.tabBySession.get("session-idle"),tab.id);
+  assert.equal(first.tabBySession.has("unattached"),false);
+  assert.equal(sidebarOrder([single,tab],sessions).ordered[0].id,"other-session");
 });

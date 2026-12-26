@@ -337,7 +337,8 @@ for (const enterInsertsNewline of [true, false]) test.describe(`Codex history pi
   test.use({ command: "codex", enterInsertsNewline });
   test("Enter selects history while the composer retains its configured newline behavior", async ({ ime }) => {
     const picker = "\x1b[2J\x1b[HResume a previous session\x1b[3;1HFilter: Cwd All  Status: Active Archived  Sort: Updated Created\x1b[5;1HType to search\x1b[7;1H› Owned conversation\x1b[999;1Henter resume  ctrl+a archive  esc start new  ctrl+c quit\x1b[5;16H\x1b[?25l\x1b[6n";
-    await ime.send(picker); await expect.poll(ime.writes).toContain("\x1b[5;16R");
+    const compact=picker.replace("Cwd All  Status: Active Archived  Sort: Updated Created","Cwd  Active  Sort: Updated").replace("esc start new","esc new");
+    await ime.send(compact); await expect.poll(ime.writes).toContain("\x1b[5;16R");
     const before = (await ime.writes()).length;
     await ime.helper.press("Enter"); await expect.poll(async () => (await ime.writes()).slice(before)).toEqual(["\r"]);
     await ime.helper.press("Shift+Enter"); await expect.poll(async () => (await ime.writes()).slice(before)).toEqual(["\r", "\r"]);
@@ -351,6 +352,12 @@ for (const enterInsertsNewline of [true, false]) test.describe(`Codex history pi
     await ime.send(picker);
     // The earlier picker produced the same reply; wait for this parse barrier.
     await expect.poll(async () => (await ime.writes()).filter(value => value === "\x1b[5;16R").length).toBe(pickerReportsBefore + 1);
+    const searched = picker.replace("Type to search", "Search: QA").replace("esc start new", "esc clear");
+    await ime.send(searched);
+    await expect.poll(async () => (await ime.writes()).filter(value => value === "\x1b[5;16R").length).toBe(pickerReportsBefore + 2);
+    const searchBefore = (await ime.writes()).length;
+    await ime.helper.press("Enter");
+    await expect.poll(async () => (await ime.writes()).slice(searchBefore)).toEqual(["\r"]);
     const imeBefore = (await ime.writes()).length;
     await ime.cdp.send("Input.imeSetComposition", { text: "日本", selectionStart: 2, selectionEnd: 2 });
     await ime.helper.dispatchEvent("keydown", { key: "Enter", code: "Enter", keyCode: 229, isComposing: true, bubbles: true, cancelable: true });

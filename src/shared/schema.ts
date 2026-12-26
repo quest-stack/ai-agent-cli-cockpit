@@ -69,6 +69,12 @@ export const tabStateSchema = z.object({
 });
 
 export const persistedSessionSchema = z.object({
+  identity: z.object({
+    color:z.number().int().min(0).max(5).optional(),
+    mark:z.enum(["","◆","●","▲","★","■","✦"]).optional(),
+    pinned:z.boolean().optional(),
+    note:z.string().max(600).optional(),
+  }).optional().catch(undefined),
   command: commandSchema,
   conversation: providerConversationSchema.nullable().optional(),
   cwd: pathSchema,
@@ -86,6 +92,8 @@ export const sessionStateSchema = persistedSessionSchema.extend({
 });
 
 export const recentSessionSchema = z.object({
+  sessionId: safeIdSchema.optional(),
+  conversation: providerConversationSchema.nullable().optional(),
   command: commandSchema,
   cwd: pathSchema,
   lastUsedAt: z.number().int().nonnegative(),
@@ -108,6 +116,13 @@ export const savedPresetSchema = z.object({
 
 export const appSettingsSchema = z.object({
   alwaysConfirmClose: z.boolean(),
+  notifyIdle: z.boolean().optional(),
+  groupSidebar: z.boolean().optional(),
+  compactSidebar: z.boolean().optional(),
+  shortHistory: z.boolean().optional(),
+  terminalFontSize: z.number().int().min(10).max(24).optional(),
+  modernUI: z.boolean().optional(),
+  showGoogle: z.boolean().optional(),
   ctrlCCopies: z.boolean().default(false),
   defaultCommand: z.enum(CLI_COMMANDS),
   // Enter で改行し、Shift+Enter で送信する。
@@ -231,6 +246,7 @@ export const ptyWriteRequestSchema = z.object({
 export const sessionIdSchema = safeIdSchema;
 
 export const notificationRequestSchema = z.object({
+  idle: z.boolean().optional(),
   sessionId: safeIdSchema,
   title: z.string().min(1).max(160),
 });

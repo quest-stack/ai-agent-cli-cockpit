@@ -133,18 +133,53 @@ Every session has its own process and working directory. The sidebar, tabs, and 
 
 Closing a running session or a tab containing running sessions asks for confirmation, including when a session is idle. Cancel or press Esc to keep working. Use ↻ beside an exited session to restart it with the same settings.
 
+## Switch between Classic and New
+
+In New, use **Ctrl+Shift+K** (⌘+Shift+K on Mac) to search sessions by name, AI, folder or short ID. Use the arrow keys and Enter to switch, or Esc to cancel. Times show how long Cockpit has observed the current status. The window title includes your session name, AI and short ID, which may be visible during screen sharing. Drag a tab or a sidebar session to reorder both lists. Split panes move together with their tab. A blue dot indicates an unseen change to waiting, error or idle after work. Select the corresponding pane to clear it. Focus mode hides the sidebar, session toolbar and tabs. It also collapses preview controls so you can read more of a document beside your conversation. Choose Show controls to switch or compare files. Toggle focus mode again to restore the normal layout.
+
+Settings can also enable idle notifications while the bell is on. Idle is an estimate of completion. Click a notification to switch to its open session when no dialog is active. Reducing terminal scrollback immediately discards lines beyond the new 2,000-line limit. Copy important output first.
+
+Double-click a file name in a reply to read it beside the conversation. If a numbered heading sits above a file path in parentheses, you can double-click the heading too.
+
+Choose **Open files on screen** to find documents in the visible conversation. A single match in the work folder opens directly. If there are several, choose one from the list. If nothing matches, use the file picker.
+
+For a file outside the work folder, such as an image in a temporary folder, double-click its full path or use **Open files on screen**. Check the location and select **Open file outside work folder**. These files never open automatically.
+
+The plus menu lists the last eight closed documents for this tab until restart. Pin to pause automatic switching. Use the folder button to locate a local file. For web and text previews, use the search button, then Enter or Shift+Enter to navigate and Esc to close.
+
+
+Open Settings (the gear icon) and select **Classic** or **New** under Interface.
+Classic is the default. The selection is saved locally and switching keeps open terminals running.
+New adds the Sessions panel, tab markers and a brief session label when you return.
+If you switch back to Classic with a pinned tab, Sessions stays available so you can unpin it.
+
+Both views support **Show Google CLIs**. Enable it to launch a separately installed
+Antigravity CLI or Gemini CLI for one session. Google sessions stay stopped on restart. Resume the latest session in the selected folder or enter a full UUID to open a specific conversation. For the session list, start the CLI and type /resume.
+
 ## Tabs, panes, and search
 
 Split a tab to keep multiple sessions visible. Use the pane's zoom button to temporarily show it alone; restore it to return to the original split sizes. Other sessions keep running while a pane is zoomed.
 
 Search looks through the current scrollback of all open sessions. The workspace layout, session names, folders, and launch commands are saved locally. **Restoring a workspace starts new processes; it does not restore the old terminal output or conversation.** Use your CLI's own resume feature when you need to continue a conversation.
 
+## Settings
+
+Open the gear in the title bar to choose Interface, Notifications, Keys, AI & startup, or History & closing. Changes take effect immediately. Press Esc to close Settings.
+
+Under **Interface**, adjust the default terminal text size from 10 to 24px. The default starts at 13px and is saved across restarts. In the new layout, right-click a session to change just that terminal while it is open. Click the number between A− and A+ to use the default again.
+
+## What’s new
+
+Choose **Try Sessions** in Release notes or in Sessions in the new layout. Pick **Review a quote** to practice pasting a draft, or **Analyze sales** to try queuing and cancelling a paste. You can also practice appending to another draft. The examples never reach your terminals. Press Esc to exit and discard the practice text.
+
+Select **What’s new** in the title bar to see the latest changes. The button disappears once you open the notes. To read them again, select **Release notes** in Settings or Help (F1).
+
 ## Preview and visual comparison
 
 Review generated files beside the conversation in the same work tab. Preview is shared by Claude Code, Codex, and PowerShell / Shell panes.
 
 1. The first localhost URL or existing output file found in CLI output opens automatically. Once you explicitly close Preview, it stays closed until you open it again.
-2. To open it yourself, choose **Preview** at the top right of the work tab.
+2. Choose **Candidates** to open local references from the CLI, including README files and UTF-8 TXT, CSV and TSV files. To browse for a file, choose **Preview** at the top right of the work tab.
 3. Use **Choose a file**, **Open a site folder**, or **Enter a URL**. Once a target is open, use **+** to add more and switch between their tabs. You can also drop a file onto Preview.
 
 For a static site, choose **Open a site folder** and select a folder containing `index.html`. Review its pages and shared assets before deployment, without starting a server. Page links open separate Preview tabs with their own updates, viewport controls and comparisons. Explicitly delivered site folders and `index.html` artifacts also use automatic discovery; dismissed previews stay closed. Apps requiring a development server still use that server's localhost URL.
@@ -171,14 +206,18 @@ HTML, localhost, and Markdown targets automatically save their first displayed s
 
 The Mac trial has Japanese controls: **プレビュー** (Preview), **ファイルを選ぶ** (Choose a file), **URLを指定** (Enter a URL), **基準を保存** (Save baseline), and **変更を比較** (Compare changes).
 
-URL targets are limited to `localhost`, `127.0.0.1`, and `[::1]`. Only resources from the same local origin are allowed, so check pages using external APIs or CDNs in a normal browser too. Word / Excel preview and semantic document comparison are not supported.
+URL targets are limited to `localhost`, `127.0.0.1`, and `[::1]`. Only resources from the same local origin are allowed, so check pages using external APIs or CDNs in a normal browser too. Semantic document comparison is not supported.
+
+Mark the visible area in Preview and add numbered instructions to a draft or paste them into an idle, empty terminal. Check the destination and send manually. The image path is temporary. Keep the tab open until the agent reads it. Compare the revised view with the marked image in the same tab. Optional local file history stores up to 60 references. Turning it off clears them.
+
+On Windows, double-click a trusted .docx, .xlsx or .pptx and choose a view. The matching desktop Office app opens a temporary copy locally. Excel displays cells and formulas with simplified formatting (up to 32 visible sheets, 2,000 rows, 100 columns and 30,000 cells per sheet). Word shows body text and tables. PowerPoint shows slide images and text, up to 100 slides. Size limits may reduce these totals. Use Print view (PDF) for pagination and Excel ranges of up to 100 cells. Double-click Excel cells, Word text runs or text below PowerPoint slides and save a new copy. Reopen the copy to check calculations and layout. Closing discards unsaved edits. Open the original to edit formulas, dates or layout. Close PowerPoint before previewing slides. Protected files, macros, external links and files over 50 MiB are unsupported.
 
 ## Copy, paste, and multiline input
 
 - Right-click a terminal to paste text or images. If text is selected, right-click copies it. Mouse-aware CLIs keep their clicks; use **Shift+right-click** for explicit paste. Right-clicking a link does not paste.
 - **Ctrl+V** or **Ctrl+Shift+V** on Windows, or **Command+V** on Mac, pastes text or a screenshot. Images are saved as temporary PNG files and their paths are inserted into the CLI. The selected CLI must support image input.
 - Dropping files onto a terminal inserts their paths.
-- By default, **Ctrl+C interrupts the CLI**. Enable **Ctrl+C copies selected text** under **Settings > KEYS** to change it. In Copy mode, Ctrl+C copies the selection; with nothing selected, it does nothing. This prevents accidental interruption, and your choice is saved.
+- By default, **Ctrl+C interrupts the CLI**. Enable **Ctrl+C copies selected text** under **Settings > Keys** to change it. In Copy mode, Ctrl+C copies the selection; with nothing selected, it does nothing. This prevents accidental interruption, and your choice is saved.
 - **Ctrl+Shift+C** copies selected text in either mode. On Mac, **Command+C** or **Command+Shift+C** copies; Control+C remains CLI input unless changed in Settings.
 - **Ctrl+Shift+X** or the pane's **Cancel input** button sends Ctrl+C to the CLI while keeping Copy mode enabled. It cancels pending input or interrupts work in progress. On Mac, use **Command+Shift+X**.
 - Normally, **Enter sends** and **Shift+Enter inserts a newline** in Claude Code and Codex. Enable **Enter inserts a newline** in Settings to reverse those two keys. This changes Cockpit's input handling, not your CLI configuration files.
@@ -209,7 +248,7 @@ These indicators are estimates. On Windows, standard Claude Code and independent
 | Alt+arrow keys | Focus an adjacent pane |
 | Ctrl+Shift+F | Search all panes |
 | Ctrl+V / Ctrl+Shift+V | Paste text or an image |
-| Ctrl+C | Interrupt or copy, as selected in Settings > KEYS |
+| Ctrl+C | Interrupt or copy, as selected in Settings > Keys |
 | Ctrl+Shift+C | Copy selected text |
 | Ctrl+Shift+X | Cancel pending input or interrupt work, retaining Copy mode |
 | Shift+Enter | Insert a newline, unless swapped in Settings |

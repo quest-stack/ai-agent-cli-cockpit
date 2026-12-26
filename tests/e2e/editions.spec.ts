@@ -89,6 +89,7 @@ for (const language of ["ja", "en"] as const) {
         expect(await app.evaluate(() => (globalThis as unknown as { editionCalls: { folderTitles: string[] } }).editionCalls.folderTitles))
           .toEqual([ui("フォルダを選択")]);
         await page.getByRole("button", { name: ui("設定"), exact: true }).click();
+        await page.getByTestId("settings-keys").click();
         await expect(page.getByLabel(ui("Enter で改行する"))).toBeVisible();
         await expect(page.getByText(ui("日本語版"), { exact: false })).toBeVisible();
         await assertEnglishUi(page, language);
@@ -115,15 +116,36 @@ for (const language of ["ja", "en"] as const) {
         expect(await page.getByTestId("launch-mode-picker").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
         await page.screenshot({ path: testInfo.outputPath("launcher-760.png") });
         await page.getByRole("button", { name: ui("設定"), exact: true }).click();
-        const settingsBox = await page.locator(".settings-popover").boundingBox();
+        const settingsBox = await page.locator(".settings-dialog").boundingBox();
         expect(settingsBox && settingsBox.y + settingsBox.height).toBeLessThanOrEqual(600);
         await page.getByRole("button", { name: ui("使い方ツアーを見る") }).scrollIntoViewIfNeeded();
         await page.screenshot({ path: testInfo.outputPath("settings-760.png") });
-        await page.getByRole("button", { name: ui("設定"), exact: true }).click();
+        await page.keyboard.press("Escape");
         await page.setViewportSize({ width: 390, height: 900 });
         await page.getByRole("button", { name: ui("設定"), exact: true }).click();
+        await page.getByTestId("settings-keys").click();
         await expect(page.getByTestId("ctrl-c-toggle")).toBeVisible();
         await page.screenshot({ path: testInfo.outputPath("launcher-390.png") });
+        await page.getByRole("button", {name:ui("リリースノート"),exact:true}).click();
+        await expect(page.getByRole("heading",{name:ui("会話から資料を開く")})).toBeVisible();
+        await assertEnglishUi(page, language);
+        expect(await page.locator(".notes-panel").evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
+        await page.screenshot({path:testInfo.outputPath("notes-390.png")});
+        await page.getByRole("button",{name:ui("作業一覧を試す")}).click();
+        const practice=page.getByTestId("desk-tour");
+        await expect(practice).toBeVisible();
+        for(let i=0;i<4;i++){
+          await assertEnglishUi(page,language);
+          expect(await practice.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
+          if(i===0) await page.screenshot({path:testInfo.outputPath("practice-390.png")});
+          await practice.getByRole("button",{name:ui(i===3?"ツアーを終了":"次へ"),exact:true}).click();
+        }
+        await page.getByRole("button",{name:ui("文字サイズを設定")}).click();
+        await expect(page.getByRole("group",{name:ui("端末の標準文字サイズ")})).toBeVisible();
+        await page.getByRole("button",{name:ui("文字を大きくする")}).click();
+        await expect(page.locator(".font-sample")).toHaveCSS("font-size","14px");
+        await assertEnglishUi(page, language);
+        expect(await page.getByRole("tabpanel",{name:ui("画面表示"),exact:true}).evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
         expect(errors).toEqual([]);
       } finally { await app.close(); }
     });

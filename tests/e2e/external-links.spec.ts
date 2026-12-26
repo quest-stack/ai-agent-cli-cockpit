@@ -26,7 +26,11 @@ test.describe.serial("terminal links open through the external-browser IPC", () 
     await mkdir(userData, { recursive: true });
     const entry = join(userData, "hidden-entry.cjs");
     await writeFile(entry, `
-      const { app, shell, ipcMain } = require('electron');
+      const { app, shell, ipcMain, dialog } = require('electron');
+      dialog.showErrorBox = (title, message) => {
+        require("node:fs").writeFileSync(require("node:path").join(__dirname,"startup-error.txt"),title+"\\n"+message);
+        app.exit(1);
+      };
       globalThis.linkTest = { opened: [], fail: false, writes: [] };
       let press;
       let dragged = false;
@@ -51,6 +55,7 @@ test.describe.serial("terminal links open through the external-browser IPC", () 
         globalThis.linkTest.opened.push(url);
       };
       app.on('browser-window-created', (_event, win) => {
+        win.webContents.setBackgroundThrottling(false);
         win.show = () => {};
         win.showInactive = () => {};
       });
@@ -72,7 +77,16 @@ test.describe.serial("terminal links open through the external-browser IPC", () 
     await expect(terminal).toBeVisible();
     sessionId = (await terminal.getAttribute("data-testid"))!.slice("terminal-".length);
     // Wait for bootstrap output to finish before injecting the test link.
-    await page.evaluate((id) => window.cockpit?.killSession(id), sessionId);
+    await page.evaluate(async (id) => {
+      const api = window.cockpit!;
+      const stop = api.killSession(id);
+      // The terminal surface may still be mounted until onExit arrives.
+      for (let step=0;step<40;step++) {
+        api.resizeSession({sessionId:id,cols:93+step%2,rows:27,sizeSettled:true});
+        await new Promise(resolve=>window.setTimeout(resolve,6));
+      }
+      await stop;
+    }, sessionId);
     await page.evaluate(() => {
       // リンクは確認なしで開く。confirm が呼ばれたら記録して拒否する。
       window.confirm = () => { document.body.dataset.confirmCalled = "1"; return false; };
@@ -170,6 +184,25 @@ test.describe.serial("terminal links open through the external-browser IPC", () 
       ["file:///C:/Windows/system32/cmd.exe", "javascript:alert(1)", "ms-settings:"].map((value) => window.cockpit?.openExternalWebLink(value)),
     ));
     expect(results).toEqual([false, false, false]);
+  });
+
+  test("local path after Japanese text opens in the current preview without launching a browser", async () => {
+    await app.evaluate(({BrowserWindow},id)=>{
+      (globalThis as unknown as {linkTest:LinkTestState}).linkTest.opened=[];
+      BrowserWindow.getAllWindows()[0].webContents.send("cockpit:pty-data",{sessionId:id,data:"\x1b[2J\x1b[H資料 README.md"});
+    },sessionId);
+    const screen=page.getByTestId("terminal-"+sessionId).locator(".xterm-screen");
+    const row=screen.locator(".xterm-rows > div").filter({hasText:"資料 README.md"});
+    await expect(row).toBeVisible();
+    await page.mouse.move(5,5);
+    const box=await row.boundingBox();
+    if (!box) throw new Error("Missing terminal row");
+    await page.mouse.move(box.x+65,box.y+7);
+    await expect(screen).toHaveClass(/xterm-cursor-pointer/u);
+    await page.mouse.down(); await page.mouse.up();
+    await expect(page.getByRole("tab",{name:"README.md",exact:true})).toBeVisible();
+    expect(await app.evaluate(()=>(globalThis as unknown as {linkTest:LinkTestState}).linkTest.opened)).toEqual([]);
+    await page.getByRole("button",{name:"プレビューを閉じる",exact:true}).click();
   });
 
   test("OS browser-launch failure is shown to the user", async () => {

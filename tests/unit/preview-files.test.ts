@@ -3,9 +3,86 @@ import { mkdtemp, mkdir, readFile, realpath, symlink, unlink, writeFile } from "
 import { join, relative } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import test from "node:test";
+import { officeEdits } from "../../src/electron/office-preview";
 
+import { attachmentPaths } from "../../src/electron/claude-attachments";
 import { cacheGrant, createGrant, createPreviewCache, fileResponse, previewKind, previewRange, renderMarkdown, resolvePreviewAsset, resolvePreviewCandidates } from "../../src/electron/preview-files";
-import { localPreviewUrl, previewFrame, previewRequestSchema, previewSavedSchema } from "../../src/shared/preview";
+import { previewPaths, screenDocuments } from "../../src/shared/preview-paths";
+import { validExcelRange, localPreviewUrl, previewFrame, previewRequestSchema, previewSavedSchema } from "../../src/shared/preview";
+
+test("Excel range is a bounded A1 reference, never a formula or another sheet",()=>{
+  for(const range of ["D15:D28","XFD1048576","A1:J10"]) assert.ok(validExcelRange(range));
+  for(const range of ["A1:B100","A0","D2:A1","=A1","A1,B4","A1:A101","A1048577","XFE1","Sheet1!A1"]) assert.ok(!validExcelRange(range));
+});
+
+test("a shorter path never captures the suffix of a longer path on the same row",()=>{
+  for(const text of ["docs/a.md → old/docs/a.md","old/docs/a.md → docs/a.md","資料/a.pdf → 旧/資料/a.pdf"]){
+    const links=screenDocuments(text);
+    assert.deepEqual(links.map(link=>link.path),text.split(" → "));
+    for(const link of links) assert.equal(text.slice(link.start,link.end),link.path);
+  }
+});
+
+test("Claude image lookup uses only validated attachment records for the selected conversation",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"attachment-"));
+  const id="11111111-1111-4111-8111-111111111111";
+  const project=join(root,root.replace(/[^a-z0-9]/giu,"-"));
+  await mkdir(project,{recursive:true});
+  const name="確認.jpg";
+  const row=(folder:string,sessionId=id,pathValidated=true,isImage=true)=>JSON.stringify({
+    type:"user",sessionId,toolUseResult:{attachments:[{path:join(root,folder,name),pathValidated,isImage}]}
+  });
+  await writeFile(join(project,id+".jsonl"),[row("one"),row("two"),row("one"),row("other","wrong"),row("bad",id,false),row("nonimage",id,true,false),'{"attachments":'].join("\n"));
+  const found=await attachmentPaths(root,id,[name],root);
+  assert.deepEqual([...(found.get(name)??[])].sort(),[join(root,"one",name),join(root,"two",name)]);
+  const label="one\\確認.jpg";
+  const similar=await attachmentPaths(root,id,[label,"two/確認.jpg","ne/確認.jpg","../one/確認.jpg","/one/確認.jpg","bad/確認.jpg"],root);
+  assert.equal(similar.size,2);
+  assert.deepEqual([...similar.get(label)!],[join(root,"one",name)]);
+  assert.deepEqual([...similar.get("two/確認.jpg")!],[join(root,"two",name)]);
+  assert.equal(screenDocuments(" › [image] sumaho\\h.jpg (230.3KB)    │ メモ")[0]?.attachment,true);
+  assert.equal((await attachmentPaths(root,"../invalid",[name],root)).size,0);
+  assert.equal((await attachmentPaths(root,id,["another.jpg"],root)).size,0);
+  assert.equal(screenDocuments("› [image] 確認.jpg (1.2MB)")[0]?.attachment,true);
+});
+
+test("Claude attachments match exact local images only on demand and preserve duplicate choices",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"cockpit-names-"));
+  const name="4案 の比較.jpg";
+  const row=" › [image] "+name+" (3MB)   │ https://example.invalid";
+  const links=screenDocuments(row);
+  assert.deepEqual(links.map(link=>link.path),[name]);
+  assert.equal(links[0].start,0);
+  const full=join(root,"home_calf_m.webp");
+  assert.equal(screenDocuments(full+"│ https://example.invalid")[0]?.path,full);
+  for(const task of ["clinic","another",".private"]){
+    const dir=join(root,"scratchpad",task,"img");
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,name),"fixture");
+    await writeFile(join(dir,"a.md"),"text");
+  }
+  assert.equal((await resolvePreviewCandidates(root,[name],true)).files.length,0);
+  const result=await resolvePreviewCandidates(root,[name,"a.md"],true,true);
+  assert.equal(result.files.length,2);
+  assert.equal((await resolvePreviewCandidates(root,[name],true,true)).unresolved,false);
+  assert.ok(result.files.every(file=>file.kind==="image" && file.label.endsWith(name) && !file.outsideWorkspace));
+});
+
+test("Office originals stay out of automatic discovery and require explicit selection",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"cockpit-office-"));
+  for(const name of ["見積.docx","決算.XLSX","提案.pptx"]){
+    await writeFile(join(dir,name),"fixture");
+    assert.deepEqual(previewPaths(name),[]);
+    assert.equal(screenDocuments(name)[0]?.path,name);
+    assert.equal((await resolvePreviewCandidates(dir,[name],true)).files.length,0);
+    const manual=await resolvePreviewCandidates(dir,[name],true,true);
+    assert.equal(manual.files[0]?.kind,"office");
+  }
+  for(const name of ["old.doc","book.xls","old.ppt","macro.docm","macro.xlsm","macro.pptm"]){
+    assert.equal(previewKind(name),null);
+    assert.deepEqual(screenDocuments(name),[]);
+  }
+});
 
 test("preview URLs accept only loopback HTTP(S), reject credentials and other schemes", () => {
   for (const value of ["http://localhost:3000", "https://127.0.0.1:8443/a", "http://[::1]:4000"]) assert.ok(localPreviewUrl(value));
@@ -95,6 +172,23 @@ test("relative artifacts resolve only from the source CLI directory and require 
   assert.deepEqual(unknown, { files: [], unresolved: true });
   const rejected = await resolvePreviewCandidates(project, ["missing.pdf", "../other/private.pdf", "linked/private.pdf"]);
   assert.deepEqual(rejected, { files: [], unresolved: true });
+  const external = await realpath(join(other, "private.pdf"));
+  assert.deepEqual(await resolvePreviewCandidates(project, [external], true), {files:[], unresolved:true});
+  const homePath=relative(homedir(),external);
+  if(homePath && !homePath.startsWith("..") && !homePath.includes(":")){
+    const label="~/"+homePath.replaceAll("\\","/");
+    assert.deepEqual(await resolvePreviewCandidates(project,[label],true),{files:[],unresolved:true});
+    assert.deepEqual((await resolvePreviewCandidates(project,[label],true,true)).files,
+      [{source:external,label,kind:"pdf",outsideWorkspace:true}]);
+    assert.deepEqual((await resolvePreviewCandidates(project,[label.replace("~/","~/nested/../")],true,true)).files,[]);
+  }
+  const manual = await resolvePreviewCandidates(project, [external, external, "../other/private.pdf",
+    join(project,"linked","private.pdf"), other, join(other,"gone.jpg")], true, true);
+  assert.deepEqual(manual, {files:[{source:external,label:external,kind:"pdf",outsideWorkspace:true}],unresolved:true});
+  await writeFile(join(other,"index.html"),"<p>External</p>");
+  const index = await realpath(join(other,"index.html"));
+  assert.deepEqual((await resolvePreviewCandidates(project,[index],true,true)).files,
+    [{source:index,label:index,kind:"web",outsideWorkspace:true}]);
 });
 
 test("home-prefixed artifacts resolve inside the CLI directory without widening its boundary", async () => {
@@ -145,4 +239,15 @@ test("a requested context preview keeps the session directory, hidden-file and s
   assert.deepEqual(result.files.map((file) => file.source), [await realpath(join(project, "AGENTS.md"))]);
   assert.deepEqual(await resolvePreviewCandidates(project, ["../other/CLAUDE.md", "linked/CLAUDE.md", ".private/DESIGN.md"], true), { files: [], unresolved: true });
   assert.deepEqual(await resolvePreviewCandidates(undefined, ["AGENTS.md"], true), { files: [], unresolved: true });
+});
+
+test("Office edits accept bounded literal replacements only",()=>{
+  const entry={kind:"excel",sheet:"Data",cell:"B1",value:"-2.5"};
+  assert.ok(officeEdits.safeParse([entry]).success);
+  for(const patch of [{value:" =A1"},{value:"+1"},{value:"@x"},{value:"-A1"},{cell:"B1:C2"},{cell:"A0"},{path:"out"}]){
+    assert.equal(officeEdits.safeParse([{...entry,...patch}]).success,false);
+  }
+  assert.equal(officeEdits.safeParse(Array(101).fill(entry)).success,false);
+  assert.equal(officeEdits.safeParse([{kind:"word",index:-1,before:"x",value:"y"}]).success,false);
+  assert.equal(officeEdits.safeParse([{kind:"slides",slide:1,shape:1,before:"x",value:"a\nb"}]).success,false);
 });

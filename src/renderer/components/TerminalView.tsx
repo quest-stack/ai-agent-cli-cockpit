@@ -74,8 +74,9 @@ export function TerminalView({
     const controller = terminalRegistry.ensure(sessionId, command);
     controller.attach(host);
     const resizeObserver = new ResizeObserver(() => {
+      if (host.closest("[hidden]")) return;
       requestAnimationFrame(() => {
-        controller.fit(host);
+        if(host.isConnected && !host.closest("[hidden]")) controller.fit(host);
       });
     });
     resizeObserver.observe(host);
@@ -88,6 +89,7 @@ export function TerminalView({
 
   useEffect(() => {
     const host = hostRef.current;
+    terminalRegistry.ensure(sessionId).setPaneVisible(visible);
     if (!visible || !host) {
       return;
     }
@@ -160,6 +162,7 @@ export function TerminalView({
     <div
       className="terminal-host"
       data-testid={`terminal-${sessionId}`}
+      onDoubleClickCapture={event=>terminalRegistry.ensure(sessionId).openDocumentAt(event.nativeEvent)}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       onFocusCapture={onFocus}

@@ -1,5 +1,8 @@
 import {
   Clock3,
+  History,
+  Plus,
+  ArrowRight,
   Folder,
   FolderOpen,
   Pin,
@@ -21,17 +24,21 @@ import { cockpitApi } from "../bridge";
 import { normalizeShellCommand } from "../../shared/platform";
 
 import { t } from "../../shared/i18n";
-import { createCliLaunchCommand, getCliKind } from "../../shared/cli-launch";
+import { providerConversationIdSchema } from "../../shared/provider-conversation";
+import { createCliLaunchCommand, getCliKind, isGoogle } from "../../shared/cli-launch";
 import type { CliLaunchMode } from "../../shared/cli-launch";
 
 import type {
   AppSettings,
   CliCommand,
+  GoogleCommand,
   ProjectCandidate,
   RecentSession,
+  SessionState,
 } from "../../shared/types";
 
 export interface LaunchInput {
+  conversation?: RecentSession["conversation"];
   command: string;
   cwd: string;
   projectName: string;
@@ -47,6 +54,7 @@ interface LauncherProps {
   onTogglePin: (path: string) => void;
   projects: ProjectCandidate[];
   recent: RecentSession[];
+  sessions: SessionState[];
   settings: AppSettings;
 }
 
@@ -57,16 +65,46 @@ export function Launcher({
   onStart,
   onTogglePin,
   projects,
-  recent,
+  recent: history,
+  sessions,
   settings,
 }: LauncherProps) {
-  const command = normalizeShellCommand(settings.defaultCommand, cockpitApi.platform);
+  const recent = useMemo(() => {
+    const seen = new Set<string>();
+    return history.filter(item => {
+      const cli = getCliKind(item.command);
+      if (!settings.showGoogle && isGoogle(cli)) return false;
+      const folder = cockpitApi.platform === "win32" ? item.cwd.replaceAll("\\","/").toLowerCase() : item.cwd;
+      const key = JSON.stringify([folder,cli ?? item.command,item.title.trim()]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  },[history,settings.showGoogle]);
+  const [expanded, expand] = useState(false);
+  const [query, search] = useState("");
+  const visibleRecent = expanded ? history.filter(item => {
+    const cli = getCliKind(item.command);
+    return (settings.showGoogle || !isGoogle(cli)) &&
+      [item.title, item.cwd, item.command].join(" ").toLowerCase().includes(query.trim().toLowerCase());
+  }) : recent.slice(0, 4);
+  const sharedFolder = visibleRecent.length > 1 && visibleRecent.every(item => item.cwd === visibleRecent[0].cwd);
+  const [google, setGoogle] = useState<GoogleCommand>();
+  useEffect(()=>{ if(!settings.showGoogle) setGoogle(undefined); },[settings.showGoogle]);
+  const command = (settings.showGoogle ? google : undefined) ?? normalizeShellCommand(settings.defaultCommand, cockpitApi.platform);
   const commandGroupId = useId();
   const launchModeGroupId = useId();
   const [launchMode, setLaunchMode] = useState<CliLaunchMode>("new");
-  const commands: { value: CliCommand; label: string }[] = [
+  const [resumeId,setResumeId]=useState("");
+  const needsId=isGoogle(command) && launchMode==="resume";
+  const invalidId=needsId && !providerConversationIdSchema.safeParse(resumeId.trim()).success;
+  const commands: { value: CliCommand | GoogleCommand; label: string }[] = [
     { value: "claude", label: "Claude Code" },
     { value: "codex", label: "Codex" },
+    ...(settings.showGoogle ? [
+      { value: "agy" as const, label: "Antigravity" },
+      { value: "gemini" as const, label: "Gemini CLI" },
+    ] : []),
     cockpitApi.platform === "darwin"
       ? { value: "shell", label: "Shell" }
       : { value: "powershell", label: "PowerShell" },
@@ -122,19 +160,25 @@ export function Launcher({
       cwd.trim().toLocaleLowerCase("en-US"),
   );
 
+  const chooseCommand = (value:CliCommand | GoogleCommand) => {
+    if (value!==command && (isGoogle(value)||isGoogle(command))) {setLaunchMode("new");setResumeId("");}
+    if (value==="agy" || value==="gemini") setGoogle(value);
+    else { setGoogle(undefined); onSelectCommand(value); }
+  };
+
   const start = async (input?: LaunchInput): Promise<void> => {
     const selectedCwd = input?.cwd ?? cwd.trim();
-    if (!selectedCwd || starting) {
+    if (!selectedCwd || starting || (!input && invalidId)) {
       return;
     }
 
     setStarting(true);
     try {
       const recentCommand = commands.find((item) => item.value === getCliKind(input?.command));
-      if (recentCommand) onSelectCommand(recentCommand.value);
+      if (recentCommand) chooseCommand(recentCommand.value);
       await onStart(
         input ?? {
-          command: createCliLaunchCommand(command, launchMode),
+          command: createCliLaunchCommand(command, launchMode)+(needsId ? " "+resumeId.trim() : ""),
           cwd: selectedCwd,
           projectName: exactProject?.name ?? getProjectNameFromPath(selectedCwd),
           stopBackgroundProcessesOnExit: canManageBackgroundProcesses && stopBackgroundProcessesOnExit ? true : undefined,
@@ -203,6 +247,12 @@ export function Launcher({
             <input
               aria-autocomplete="list"
               aria-controls="project-options"
+              onKeyDown={event=>{
+                if (event.key==="Escape" && dropdownOpen && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  setDropdownOpen(false);
+                }
+              }}
               aria-expanded={dropdownOpen}
               autoComplete="off"
               id="project-path"
@@ -301,7 +351,7 @@ export function Launcher({
                   checked={command === item.value}
                   data-testid={`cli-option-${item.value}`}
                   name={commandGroupId}
-                  onChange={() => onSelectCommand(item.value)}
+                  onChange={() => chooseCommand(item.value)}
                   type="radio"
                   value={item.value}
                 />
@@ -309,22 +359,26 @@ export function Launcher({
               </label>
             ))}
           </div>
-          <p className="cli-picker-note">{t("前回の選択を次回も使います")}</p>
+          <p className="cli-picker-note">{google ? t("導入済みのGoogle CLIを今回だけ起動します。履歴は起動後に /resume で選べます。") : t("前回の選択を次回も使います")}</p>
         </fieldset>
-        {(command === "claude" || command === "codex") && <fieldset className="cli-picker" data-testid="launch-mode-picker">
+        {(command === "claude" || command === "codex" || isGoogle(command)) && <fieldset className="cli-picker" data-testid="launch-mode-picker">
           <legend className="field-label">{t("セッションの開始方法")}</legend>
           <div className="cli-options launch-mode-options">
             {([
               { value: "new", label: t("新規セッションを開始"), description: t("選択したフォルダで、新しくCLIを起動します") },
-              { value: "resume", label: t("履歴から選んで再開"), description: t("起動後、CLIの履歴からセッションを選びます") },
+              { value: "resume", label: isGoogle(command)?t("IDで再開"):t("履歴から選んで再開"), description: isGoogle(command)?t("会話IDを指定します。一覧は新規起動後に /resume"):t("起動後、CLIの履歴からセッションを選びます") },
               { value: "continue", label: t("直近のセッションを再開"), description: t("選択したフォルダの直近の履歴を、そのまま再開します") },
             ] as const).map((item) => <label className="cli-option launch-mode-option" key={item.value}>
               <input aria-describedby={`${launchModeGroupId}-${item.value}`} aria-label={item.label}
                 checked={launchMode === item.value} data-testid={`launch-mode-${item.value}`} name={launchModeGroupId}
                 onChange={() => setLaunchMode(item.value)} type="radio" value={item.value} />
-              <span><strong>{item.label}</strong><small id={`${launchModeGroupId}-${item.value}`}>{item.description}</small></span>
+              <span><strong>{item.value==="new"?<Plus size={14} aria-hidden="true"/>:item.value==="resume"?<History size={14} aria-hidden="true"/>:<Clock3 size={14} aria-hidden="true"/>}{item.label}</strong><small id={`${launchModeGroupId}-${item.value}`}>{item.description}</small></span>
             </label>)}
           </div>
+          {needsId && <div className="launcher-fields-row"><label><span className="field-label">{t("会話ID（UUID）")}</span>
+            <input data-testid="google-resume-id" aria-invalid={!!resumeId && invalidId} value={resumeId} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              onChange={event=>setResumeId(event.target.value)} />
+          </label></div>}
         </fieldset>}
         <div className="launcher-fields-row">
           <label>
@@ -333,7 +387,7 @@ export function Launcher({
               aria-label={t("セッション名")}
               maxLength={160}
               onChange={(event) => setSessionName(event.target.value)}
-              placeholder={t("未入力ならCLI名")}
+              placeholder={launchMode === "resume" && !needsId ? t("Cockpitでの表示名（履歴の検索には使いません）") : t("未入力ならCLI名")}
               value={sessionName}
             />
           </label>
@@ -358,49 +412,59 @@ export function Launcher({
 
         <button
           className="start-button"
-          disabled={!cwd.trim() || starting}
+          disabled={!cwd.trim() || starting || invalidId}
           type="submit"
         >
           <Play aria-hidden="true" fill="currentColor" size={16} />
-          {starting ? "Starting…" : "Start Session"}
+          {starting ? "Starting…" : (command==="codex" || command==="claude") && launchMode!=="new"
+            ? t(launchMode==="resume"?"{value0}の履歴を開く":"{value0}の直近の会話を再開",{value0:command==="codex"?"Codex":"Claude Code"})
+            : "Start Session"}
           <kbd>Enter</kbd>
         </button>
 
         {recent.length > 0 && (
           <div className="recent-launches">
             <div className="recent-heading">
-              <Clock3 aria-hidden="true" size={14} />
-              <span>{t("最近使ったフォルダから起動")}</span>
+              <Clock3 aria-hidden="true" size={14} />{t("最近の作業")}
+              {sharedFolder && <small title={visibleRecent[0].cwd}>{visibleRecent[0].projectName}</small>}
+              <button type="button" aria-expanded={expanded} onClick={()=>{expand(!expanded);search("");}}>
+                {expanded?t("折りたたむ"):t("履歴を検索")}</button>
             </div>
-            <p className="cli-picker-note">{t("同じフォルダで新規起動するか、resumeで履歴から再開できます")}</p>
-            <div className="recent-list">
-              {recent.slice(0, 4).map((item, index) => {
-                const cli = getCliKind(item.command);
-                const newCommand = cli ?? item.command;
-                const canResume = cli === "claude" || cli === "codex";
-                return <div className="recent-entry" key={`${item.cwd}-${item.command}-${item.title}`}>
-                <button
-                  className="recent-item"
-                  onClick={() =>
-                    void start({
-                      command: newCommand,
-                      cwd: item.cwd,
-                      projectName: item.projectName,
-                      title: item.title,
-                    })
-                  }
-                  title={`${item.cwd} · ${newCommand}`}
-                  type="button"
-                >
-                  <span>{item.title.trim() || getDefaultSessionTitle(item.command)}</span>
-                  <small>{item.projectName}</small>
-                  <Play aria-hidden="true" size={13} />
-                  <em>{cli ? t("同じフォルダで新規起動") : t("同じ設定で起動")}</em>
-                </button>
-                {canResume && <button className="recent-resume" data-testid={`recent-resume-${index}`}
-                  aria-label={t("{value0}のフォルダでresumeを起動", { value0: item.title.trim() || item.projectName })}
-                  disabled={starting} onClick={() => void start({ command: createCliLaunchCommand(cli, "resume"), cwd: item.cwd,
-                    projectName: item.projectName, title: item.title })} type="button">{t("履歴から選んで再開")}</button>}
+            {expanded && <input type="search" className="recent-filter" aria-label={t("起動履歴を検索")}
+              placeholder={t("作業名・AI・フォルダを検索")} value={query} onChange={e=>search(e.target.value)}
+              onKeyDown={e=>{if(e.key==="Enter" && !e.nativeEvent.isComposing)e.preventDefault();}}/>}
+            {expanded && !visibleRecent.length && <p>{t("一致する作業はありません")}</p>}
+            <div className={"recent-list"+(expanded?" expanded":"")}>
+              {visibleRecent.map((item,index) => {
+                const cli=getCliKind(item.command);
+                const canResume=cli==="codex" || cli==="claude";
+                const name=item.title.trim() || getDefaultSessionTitle(item.command);
+                const label=commands.find(entry=>entry.value===cli)?.label ?? cli ?? t("同じ設定で起動");
+                const conversation=canResume && item.conversation?.cli===cli ? item.conversation : undefined;
+                const open=conversation && sessions.some(s=>s.status!=="error" && s.status!=="exited"
+                  && s.conversation?.cli===cli && s.conversation?.id===conversation.id);
+                const base={cwd:item.cwd,projectName:item.projectName,title:item.title};
+                return <div className="recent-entry" role="group" aria-label={name} key={JSON.stringify([item.cwd,item.command,item.title,item.sessionId,index])}>
+                  <div className="recent-caption" title={name+" · "+item.cwd}>
+                    <span>{name}</span>
+                    <div><b data-cli={cli}>{label}</b>{expanded && <small>{new Date(item.lastUsedAt).toLocaleString()}</small>}{!sharedFolder && <small>{item.projectName}</small>}</div>
+                  </div>
+                  <div className="recent-actions">
+                    <button type="button" className="recent-item" disabled={starting}
+                      title={cli?t("同じフォルダで新規起動"):t("同じ設定で起動")}
+                      onClick={()=>void start({...base,command:cli??item.command})}>
+                      <Plus size={13} aria-hidden="true"/>{cli?t("新規"):t("同じ設定で起動")}
+                    </button>
+                    {canResume && <button className="recent-resume" type="button" data-testid={`recent-resume-${index}`}
+                      title={item.cwd+" · "+t("このフォルダの会話を選ぶ")} disabled={starting}
+                      onClick={()=>void start({...base,command:createCliLaunchCommand(cli,"resume")})}>
+                      <History size={14} aria-hidden="true"/>{t("履歴を開く")}
+                    </button>}
+                    {conversation && <button className="recent-direct" type="button" data-testid={`recent-direct-${index}`}
+                      disabled={starting} onClick={()=>void start({...base,command:conversation.cli,conversation})}>
+                      {open?t("作業に戻る"):t("この会話を再開")}<ArrowRight size={14} aria-hidden="true"/>
+                    </button>}
+                  </div>
                 </div>;
               })}
             </div>

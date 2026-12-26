@@ -119,6 +119,10 @@ are denied. Permissions remain denied except fullscreen for the active preview.
 Selected files and actually requested assets are polled without scanning the
 project tree. Two matching change observations precede updates. HTML/Markdown/
 images update while visible; closed views retain an update flag until reopened.
+When a static text or image preview is hidden, retain at most the two most
+recent hidden readers for 60 seconds. Reuse the file cache, target and scroll
+state on return. Keep active views, HTML forms, localhost, PDF and video views
+intact. Reuse the existing poll cycle and skip eviction during captures.
 PDF/MP4 require explicit application. Files are copied to immutable temporary
 versions so the original can be regenerated; two recent versions are retained
 and older unlocked cache files are removed. Videos pause and mute when hidden,
@@ -308,8 +312,11 @@ CLI text is parsed for a bounded list of supported artifact paths. Discovery
 IPC checks tab/session ownership against the saved workspace and resolves only
 from that session's recorded launch cwd. Existing files inside the real cwd are
 returned as candidates; unsupported source extensions, hidden files and symlink
-escapes are excluded. Unknown cwd, missing files and outside paths lead to the
-manual picker. No filesystem scan, output logging or cwd guess is added.
+escapes are excluded. Only manual screen discovery may also offer an existing
+absolute local file outside the cwd. Show its canonical path for explicit selection
+before adding it, even for one result. Do not infer an external site root or put
+it into automatic delivery. Unknown cwd and missing files lead to the manual
+picker. No filesystem scan, output logging or cwd guess is added.
 The first verified artifact may fill an empty preview automatically; later
 candidates remain selectable. Runtime directory changes inside a CLI are not observed.
 
@@ -401,9 +408,14 @@ Windows lifecycle hooks. No provider history is parsed, copied or converted by
 Cockpit. CLI choice remains persisted separately from the launcher's local mode.
 The launcher labels the options as a new session, resume from history, or
 continuing the most recent session. All three descriptions remain visible, with
-accessible radio names and descriptions. Recent-folder cards separate starting
+accessible radio names and descriptions. Recent rows separate starting
 a new session from opening the CLI's resume picker; a saved resume/continue
 command cannot accidentally turn their new-session action into a history resume.
+An observed provider ID enables a separate direct resume action. An open
+conversation with the same provider and ID is focused without spawning a CLI.
+The folder, provider and title only group rows for display. They never establish
+conversation identity. Codex's full and compact history pickers both use Enter
+to confirm, including when the terminal normally maps Enter to a newline.
 Custom commands retain their exact invocation. Provider UUIDs are now stored per
 Cockpit session, separately from the command/cwd. Startup resumes that exact UUID;
 legacy sessions without an identity open the CLI picker instead of guessing the
@@ -511,7 +523,42 @@ Windows CI includes the same source and packaged-app preview suite. These jobs
 use the existing standard hosted runners; they do not publish a Release or
 change billing settings. A configured job is not evidence that it has passed.
 
+## Terminal shutdown
+
+A pending Windows PTY close can outlive the native process. Ignore late input
+and layout messages once shutdown starts. Cancel queued redraws and only redraw
+the same terminal instance. A resize failure during natural exit is logged
+locally without throwing through the one-way Electron IPC handler.
+
+## Session navigation and local recovery
+
+In New, the sidebar follows the saved tab order. Dragging a session moves its whole tab and keeps the active pane and split layout intact. Unattached sessions remain accessible at the end.
+
+Quick switching uses the existing session ID and pane selection path. Ctrl+K
+remains available to the CLI. Notifications carry an ID, never terminal input.
+Do not recreate a closed tab on notification clicks. Unread badges reflect
+status transitions, not transcript analysis. The elapsed-time timer runs only
+while the quick switcher is open. Short scrollback is opt-in and truncates
+existing history. Diagnostic clipboard summaries use an allowlist of aggregate
+counts and availability flags.
+
+Terminal file links use the project-scoped discovery check on click. Local
+folder reveal accepts an existing preview ID only. Search runs in the active
+guest. Recent closed items stay in memory for the lifetime of that tab.
+A stale process marker is advisory. Only validated workspace snapshots can
+be recovered. Both previous and pre-update fallbacks disable automatic session
+execution and the remote inbox.
+
 ## Windows build
+
+The standard and language-edition builds share the dependency filters in
+`package.json`. Vite bundles the renderer imports. Keep the original dependencies
+in the license inventory, but omit their duplicate renderer packages from ASAR.
+The main process uses Zod's CommonJS entry and node-pty's upstream prebuild
+for the target architecture, including its matching ConPTY files. When updating
+these dependencies, verify both packaged PTY startup and Preview. Windows ships
+Japanese and US/UK English Chromium UI resources. Other system locales may use
+English for Chromium controls. Keep ICU data, graphics fallbacks and notices.
 
 `.github/workflows/windows-build.yml` builds Japanese and English installers
 on GitHub-hosted x64 and ARM64 Windows runners. Each target uses native Node.js
@@ -678,6 +725,39 @@ hooks. Shared Codex also keeps output detection: its existing daemon owns server
 configuration, and client overrides are not assumed to reconfigure that daemon.
 Shared startup and phone opt-in are preserved.
 
+## Returning to a session
+
+The active pane displays a non-modal, pointer-transparent name on mount and
+window focus. The previous session ID survives window blur in memory only.
+Only the explicit return button is interactive. Never intercept a submit
+keystroke, change a conversation, or write to the terminal to display a name.
+
+The sessions dialog keeps drafts separate by session ID. Plain-text storage
+and naming from drafts/inbox requests are opt-in. Handoff appends to the
+recipient draft. Queueing expires after one hour, binds to the running session
+and conversation and inserts text only on a recognized, quiet input surface.
+The user submits in the CLI. Queues do not survive a restart.
+
+Only the trusted renderer can request process statistics or Git output.
+The main process supplies cwd from the managed PTY. Relative CLI edit hints
+are bounded in memory and never used as arguments. They cannot prove authorship.
+A validated session snapshot is retained at startup and before a version change.
+Recovery disables the launch inbox and leaves terminals stopped.
+
+## Local diagnostic retention and relay lifetime
+
+Standard builds omit per-key, composition and fit diagnostics. Startup, errors,
+remote launch and process events still go to the local diagnostic log. The
+writer batches up to 64 KiB, bounds queued UTF-8 data to 1 MiB and records an
+overflow count. The active file and one previous generation each hold up to
+8 MiB. Oversized pre-upgrade files are renamed once to diagnostic.log.legacy-*
+without reading their contents. Existing backups are outside this rotation.
+
+Observation is passive. With no matching thread request pending, the observer
+skips response payloads. Forwarding still uses the original bytes. Shutdown
+targets only the relay belonging to a disconnected client. Never sweep by
+process name or stop the managed daemon, Chrome or its native messaging hosts.
+
 ## Codex shared-server startup
 
 For the standard `codex` session command, Cockpit reads the existing boolean
@@ -692,3 +772,75 @@ daemon start leaves an actionable error in the shell and does not fall back to a
 independent writer. This selection happens for new or restarted panes; existing
 processes are not migrated or interrupted. Claude, PowerShell and custom commands
 retain their existing startup behavior.
+
+## Local worksets and optional Google terminals
+
+Workset restoration adds stopped panes and skips tabs overlapping an open session
+or provider-scoped conversation. It launches no shells. Templates and worksets
+stay in local storage. Process sampling requires an explicit request in the open
+desk, skips hidden windows and allows only one outstanding probe per monitor.
+Google commands are local, single-launch selections. Resolve executables
+asynchronously at launch. Keep the default CLI, remote launch allowlist, provider
+conversation mapping and Codex browser transport independent of this selection.
+
+## Interface preferences
+
+Absent modernUI and showGoogle settings both mean off. Views share the workspace,
+terminal registry and pane tree. Switching views must preserve terminal hosts and
+pending input. Keep Desk mounted for drafts and leave its trigger available in
+Classic while a pin needs an unlock path. The Google visibility preference filters
+launcher choices and recent shortcuts independently of the selected view.
+
+## Preview candidates and Google resume
+
+Explicit deliveries may include a labeled link or a local file URL. Unverified
+files stay outside automatic selection. Retry an unresolved generated file once
+after 900 ms. Project context and UTF-8 plain-text references can appear as manual
+candidates without taking over the selected preview. Discovery uses the existing
+session root and real-path checks. Text and delimited files use escaped preformatted
+text. Explicit local file requests can reopen a closed panel.
+
+The Google launcher accepts a full UUID or the current folder's latest session.
+It does not submit slash commands on behalf of a user or auto-start on reload.
+
+## Office reading and print previews
+
+Windows desktop Office converts explicitly selected local DOCX, XLSX and PPTX files only. Use a single on-demand PowerShell worker, a read-only copy in the managed preview cache, and a sandboxed reader or the existing PDF viewer on explicit print request. The reader uses SpreadsheetML with A1 formulas, Word body text/tables, or PowerPoint PNG slides and text. Cap visible Excel content at 32 sheets and 30,000 cells per sheet (2,000 rows and 100 columns maximum), slide output at 100 slides and 16 MB of images. Report partial output. Never auto-deliver, restore or silently reconvert these files. Keep the original path for reveal and change detection. Reject macro-enabled formats and restricted inputs. The source limit is 50 MiB. No bundled converter or remote rendering service. Excel range requests require a visible sheet and a bounded A1 rectangle of at most 100 cells. Export only on explicit action. Double-click Excel cells, Word text runs or text below PowerPoint slides and save a new copy. Reopen the copy to check calculations and layout. Closing discards unsaved edits. Limit each batch to 100 changes, revalidate source and edit payload, write to an isolated copy and require exclusive creation at the destination.
+
+## Preview review
+
+Load the annotation editor on demand. Keep marked screenshots in the owner’s temporary cache. Pass only the path in a draft or guarded paste. Revalidate the destination after asynchronous capture and never submit the request. Comparison state is transient. Local file history is opt-in, capped at 60 references and cleared when disabled.
+
+## Session coordination and preview lifetime
+
+The modern sidebar reads the terminal's existing pending-input signal. The artifact
+index references only mounted preview tabs and their bounded file candidates and
+recent targets. Searching this index never scans directories or reads file bodies.
+An explicit selection goes through the normal preview add request. Cross-tab display
+borrows the source tab's existing target and grant. Only the visible panel presents
+it. The responsive comparison takes two successive snapshots of one view on demand.
+
+A workset pause starts with no checked sessions. It requires a matching saved
+conversation, working folder and session ID. Recheck pending terminal input, queue
+state, pins and idle status for each selection. The PTY owner polls activity and
+checks the expected conversation and idle state immediately before stopping.
+Stop on the first failed validation. Keep the layout and never restart unrelated
+shell commands. Reported edit paths are hints for a human-reviewed draft only.
+
+## Claude image attachments
+
+Only a user gesture on an [image] row (including the visible documents picker) can look up local originals. The main process resolves the Claude conversation ID from the saved pane and rechecks it after lookup. Read at most the last 16 MiB of that project's corresponding local JSONL, matching only validated image attachment metadata on exact filenames. No transcript content or thumbnails are persisted or sent to the renderer. Local files can differ from transmitted images. Preserve explicit selection outside the workspace. Missing history uses ordinary discovery. No extra hooks or polling.
+
+## Local workflow and resource limits
+
+A review handoff appends instructions and an optional local path to a draft. The recipient gets no automatic submission or conversation transcript. Inactivity and visible warnings are clues only. They cannot authorize termination, retries or browser changes.
+
+The detached reader transfers the existing view. Position history stays in memory (40 entries). Filename lookup uses at most 11 validated paths per session and rechecks them through discovery. Explicit bare image requests can additionally match exact filenames in common output folders and up to 48 scratchpad task folders (including img and images). This lookup skips redirected folders, visits at most 256 entries per folder, and never runs on passive terminal output. Keep three automatic comparison baselines per panel, protecting explicit user baselines. Hidden terminals can release GPU resources while the CLI continues running.
+
+## In-app release notes
+
+Keep the short, localized reader guide in ReleaseNotes.tsx aligned with the user-facing changelog. Change its edition identifier when the guide changes for a release. The title bar shows an unread indicator until the guide is opened. Settings and Help remain available in both layouts. Reading the guide uses local storage only. It does not depend on the update feed or a network connection.
+
+The saved terminalFontSize is an optional integer from 10 to 24, with 13 as the fallback. A per-terminal override lasts for the lifetime of its terminal controller. Applying a new default updates existing non-overridden controllers and future terminals. Resetting a terminal to its default opts it back into global changes.
+
+The optional Sessions practice dialog is mounted only on demand from Sessions or Release notes. Its two examples use component-local state. It must never dispatch PTY input, change real drafts, use the clipboard or schedule a real paste. Escape dismisses only the practice dialog and restores focus to the originating button.

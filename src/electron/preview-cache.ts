@@ -7,7 +7,7 @@ import { z } from "zod";
 
 const markerName = "owner.json";
 const ownerSchema = z.object({ kind: z.literal("cockpit-preview-cache-v1"), pid: z.number().int().positive(), nonce: z.string().uuid() });
-const ownedFile = /^(?:page-)?[a-f0-9-]{36}\.(?:mhtml|png|html|htm|md|jpe?g|gif|webp|svg|pdf|mp4)$/iu;
+const ownedFile = /^(?:page-)?[a-f0-9-]{36}\.(?:mhtml|png|html|htm|md|txt|csv|tsv|jpe?g|gif|webp|svg|pdf|mp4|docx|xlsx|pptx)$/iu;
 const rootName = "cli-cockpit-preview-v1";
 
 function alive(pid: number): boolean {

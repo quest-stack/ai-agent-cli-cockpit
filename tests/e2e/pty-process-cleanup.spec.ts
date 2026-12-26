@@ -1,12 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { expect, test, type Page } from "@playwright/test";
 import { _electron as electron } from "playwright";
 
 import { createDefaultWorkspace } from "../../src/electron/defaults";
 import type { CockpitApi, PersistedWorkspace } from "../../src/shared/types";
+
+async function hiddenArgs(userData: string): Promise<string[]> {
+  const entry = join(userData, "hidden-cleanup.cjs");
+  await writeFile(entry, `
+    const { app, dialog, net } = require("electron");
+    dialog.showErrorBox = (title, message) => {
+      require("fs").writeFileSync(require("path").join(__dirname,"startup-error.txt"), title+"\\n"+message);
+      app.exit(1);
+    };
+    net.fetch = async () => new Response("{}");
+    app.on("browser-window-created", (_, win) => {
+      win.show = win.showInactive = () => {};
+      win.webContents.setBackgroundThrottling(false);
+    });
+    require(${JSON.stringify(resolve("dist/electron/main.js"))});
+  `, "utf8");
+  return [entry];
+}
 
 function isAlive(pid: number): boolean {
   try {
@@ -59,7 +77,7 @@ for (const target of ["running pane", "exited pane", "exited tab"] as const) {
     const packaged = process.env.COCKPIT_PACKAGED_EXECUTABLE;
     const app = await electron.launch({
       ...(packaged ? { executablePath: packaged } : {}),
-      args: packaged ? [] : ["."],
+      args: packaged ? [] : await hiddenArgs(userDataPath),
       env: { ...process.env, COCKPIT_USER_DATA: userDataPath },
     });
     const childPids: number[] = [];
@@ -209,7 +227,7 @@ test("Windows reaps selected sessions after their launchers exit and preserves o
   const packagedExecutable = process.env.COCKPIT_PACKAGED_EXECUTABLE;
   const app = await electron.launch({
     ...(packagedExecutable ? { executablePath: packagedExecutable } : {}),
-    args: packagedExecutable ? [] : ["."],
+    args: packagedExecutable ? [] : await hiddenArgs(userDataPath),
     env: { ...process.env, COCKPIT_USER_DATA: userDataPath },
   });
   const childPids: number[] = [];

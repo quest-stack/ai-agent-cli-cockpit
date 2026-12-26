@@ -14,6 +14,23 @@ export function getSessionIdsInTab(tab: TabState): string[] {
   )];
 }
 
+/** A split belongs to one tab. Preserve pane order and keep unattached sessions reachable. */
+export function sidebarOrder(tabs: readonly TabState[], sessions: readonly SessionState[]) {
+  const remaining = new Map(sessions.map(session => [session.id, session]));
+  const tabBySession = new Map<string, string>();
+  const ordered: SessionState[] = [];
+  for (const tab of tabs) {
+    for (const id of getSessionIdsInTab(tab)) {
+      const session = remaining.get(id);
+      if (!session) continue;
+      tabBySession.set(id, tab.id);
+      ordered.push(session);
+      remaining.delete(id);
+    }
+  }
+  return { ordered: ordered.concat([...remaining.values()]), tabBySession };
+}
+
 export function getRunningSessionIdsInTab(
   tab: TabState,
   sessions: readonly SessionState[],

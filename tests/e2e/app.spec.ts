@@ -109,8 +109,9 @@ test("PowerShell session, six-pane layout, search and restore work together", as
     console.info("[PowerShell E2E] PowerShell command produced its response");
 
     await page.getByRole("button", { name: "設定", exact: true }).click();
+    await page.getByTestId("settings-keys").click();
     await page.getByTestId("ctrl-c-toggle").check();
-    await page.getByRole("button", { name: "設定", exact: true }).click();
+    await page.keyboard.press("Escape");
     await page.locator(".xterm-helper-textarea").focus();
     // If cancel does not clear the real PSReadLine input, this comment consumes
     // the following command and the response cannot appear.

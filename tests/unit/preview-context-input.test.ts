@@ -61,3 +61,10 @@ test("cancelled, over-limit or untracked cursor edits cannot cause an accidental
   assert.deepEqual(input.push("Review DESIGN.md\r"), ["DESIGN.md"]);
   assert.deepEqual(input.push("Review\u001b[1;1R AGENTS.md\r"), ["AGENTS.md"]);
 });
+
+test("explicit requests to open a local artifact also work after dismissal",()=>{
+  assert.deepEqual(requestedContextPaths("docs/報告.pdfを開いて"),["docs/報告.pdf"]);
+  assert.deepEqual(requestedContextPaths("show notes.txt"),["notes.txt"]);
+  assert.deepEqual(requestedContextPaths("report.pdfを開いて。ただしreport.pdfを開かないで"),[]);
+  assert.deepEqual(requestedContextPaths("report.pdfを開かないで"),[]);
+});

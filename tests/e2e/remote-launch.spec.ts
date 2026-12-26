@@ -123,9 +123,10 @@ for (const cli of [undefined, "claude", "codex"] as const) {
       const page = await app.firstWindow();
       await expect(page.getByTestId("launcher")).toBeVisible();
       await page.getByRole("button", { name: "設定", exact: true }).click();
+      await page.getByTestId("settings-startup").click();
       await expect(page.getByText(/inbox フォルダに置かれた依頼から Claude Code または Codex/u)).toBeVisible();
       await page.screenshot({ path: info.outputPath("remote-launch-settings.png") });
-      await page.getByRole("button", { name: "設定", exact: true }).click();
+      await page.keyboard.press("Escape");
       await expect(page.getByText(/inbox フォルダに置かれた依頼から Claude Code または Codex/u)).toHaveCount(0);
       const prompt = "①②の変更を確認して、結果だけ教えてください。";
       await writeFile(join(inbox, "request.json"), JSON.stringify({ cli, cwd: project, title: "Owned remote launch", prompt }), "utf8");
@@ -200,21 +201,34 @@ test("actual Codex receives an inbox request and runs its initial status command
     });
     await writeFile(join(inbox, "actual-codex.json"), JSON.stringify({ cli: "codex", cwd: project, title: "Owned inbox acceptance", prompt: "/status" }), "utf8");
     const plain = async (): Promise<string> => stripVTControlCharacters((await output.jsonValue()).text);
-    await expect.poll(plain, { timeout: 90_000 }).toMatch(/Session:\s*[a-f\d-]{36}/iu);
+    // Shared-server Codex displays the server and model instead of the UUID.
+    // Check the exact saved ID against the CLI's resume command on exit below.
+    const sessionLine=/Session:\s*([a-f\d-]{36})/iu;
+    await expect.poll(async()=>{
+      const text=await plain();
+      return sessionLine.test(text) || /Session Server:\s*ws:\/\/127\.0\.0\.1:\d+/iu.test(text) && /Model:/iu.test(text);
+    }, { timeout: 90_000 }).toBe(true);
     const saved = await json(join(directory, "session.json")) as PersistedWorkspace;
     const session = saved.sessions[0];
     expect(session.command).toBe("codex");
     expect(session.conversation?.cli).toBe("codex");
-    expect(await plain()).toContain(session.conversation!.id);
+    const displayed=sessionLine.exec(await plain());
+    expect(session.conversation!.id).toMatch(/^[a-f\d-]{36}$/iu);
+    if(displayed) expect(displayed[1]).toBe(session.conversation!.id);
     await page.getByTestId(`terminal-${session.id}`).screenshot({ path: info.outputPath("actual-codex-status.png") });
     await writeFile(info.outputPath("actual-codex-result.json"), JSON.stringify({ conversation: session.conversation, initialCommand: "/status", inferenceTurns: 0, sourceConversationTouched: false }), "utf8");
+    // Recent Codex builds show /status in a dialog which consumes typed keys.
+    if (/esc\s+close/iu.test(await plain())) {
+      await page.evaluate(id=>window.cockpit!.writeSession({sessionId:id,data:"\x1b"}),session.id);
+      await expect.poll(async()=>!(await page.getByTestId(`terminal-${session.id}`).locator(".xterm-rows").innerText()).includes("esc close")).toBe(true);
+    }
     await page.evaluate(async (id) => {
       await window.cockpit!.writeSession({ sessionId: id, data: "/quit" });
       // Codex treats a simultaneous text+Enter write as a paste, so submit separately.
       await new Promise(resolve => window.setTimeout(resolve, 200));
       await window.cockpit!.writeSession({ sessionId: id, data: "\r" });
     }, session.id);
-    await expect.poll(plain, { timeout: 15_000 }).toContain(`resume ${session.conversation!.id}`);
+    await expect.poll(async()=> (await plain()).includes(`resume ${session.conversation!.id}`), { timeout: 15_000 }).toBe(true);
     const escapedProject = project.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
     await expect.poll(plain).toMatch(new RegExp(`PS ${escapedProject}>\\s*$`, "u"));
     await exitShell(page, session.id);

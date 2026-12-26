@@ -1,4 +1,6 @@
 export const DIAGNOSTIC_LOGGING = true;
+// Only a diagnostic build needs per-keystroke IPC.
+export const TRACE_TERMINAL_INPUT = false;
 
 export const DIAGNOSTIC_CATEGORIES = {
   appStart: "app.start",

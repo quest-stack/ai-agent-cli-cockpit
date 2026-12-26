@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { previewRequestSchema } from "../../src/shared/preview";
-import { previewArtifactPaths, previewDeliveredPaths, previewPaths, previewUrls } from "../../src/shared/preview-paths";
+import { screenDocuments, previewArtifactPaths, previewDeliveredPaths, previewPaths, previewUrls } from "../../src/shared/preview-paths";
 
 test("PTY newline expansion preserves wrapped delivered paths without crossing blank lines", () => {
   const path = "clients/Sample Leaf Japan/01_編集元/確認依頼.md";
@@ -155,4 +155,44 @@ test("visual differences group nearby changed pixels and ignore small raster col
   assert.deepEqual(visualChanges(before, after, width, height), [{ x: 0, y: 0, width: 32, height: 16 }, { x: 64, y: 48, width: 16, height: 16 }]);
   assert.deepEqual(visualChanges(before, after, width, height, 16), [{ x: 64, y: 48, width: 16, height: 16 }]);
   assert.throws(() => visualChanges(before, new Uint8ClampedArray(10), width, height), /Invalid/u);
+});
+
+test("CLI deliveries recognize labels and punctuation without opening incidental files",()=>{
+  assert.deepEqual(previewUrls("[画面](http://localhost:5173)"),["http://localhost:5173/"]);
+  assert.deepEqual(previewUrls("http://localhost:5173。"),["http://localhost:5173/"]);
+  assert.deepEqual(previewDeliveredPaths("[確認](/C:/work/page.html)"),["C:/work/page.html"]);
+  assert.deepEqual(previewDeliveredPaths("成果物：[完成版](docs/index.html)"),["docs/index.html"]);
+  assert.deepEqual(previewDeliveredPaths("確認用です → [完成版](docs/index.html)。"),["docs/index.html"]);
+  assert.deepEqual(previewDeliveredPaths("開きました file:///C:/work/my%20page.html"),["C:/work/my page.html"]);
+  assert.deepEqual(previewDeliveredPaths("report.pdfを開きました。"),["report.pdf"]);
+  assert.deepEqual(previewPaths("Reading README.md\nnotes.txt\nsales.csv",true),["README.md","notes.txt","sales.csv"]);
+  assert.deepEqual(previewArtifactPaths("Reading README.md\nnotes.txt\nsales.csv"),[]);
+});
+
+test("bare Windows paths span Codex hard wraps without opening the basename alone", () => {
+  const prefix = "C:\\Users\\demo1\\sample-workspace\\company\\営業・広報\\07_作業記録\\DEMO1下書き_修正依頼を漏らさない";
+  const suffix = "仕組み_20261223";
+  const text = "  " + prefix + "\n  " + suffix + ".html\n\n  " + prefix + "\n  " + suffix + ".md";
+  const docs = screenDocuments(text);
+  assert.deepEqual(docs.map(d => d.path), [prefix + suffix + ".html", prefix + suffix + ".md"]);
+  for (const [i, doc] of docs.entries()) {
+    assert.equal(text.slice(doc.start, doc.end).replaceAll("\n  ", ""), doc.path);
+    assert.ok(doc.start <= (i ? text.lastIndexOf(prefix) : text.indexOf(prefix)));
+  }
+  assert.deepEqual(screenDocuments("  D:/My Work/企\n  画書.xl\n  sx").map(d => d.path), ["D:/My Work/企画書.xlsx"]);
+  for (const boundary of ["\n", "  \n", "• ", "D:\\別\\", "https://host/"]) {
+    assert.ok(!screenDocuments(prefix + "\n" + boundary + "other.html").some(d => d.path.startsWith(prefix)));
+  }
+  assert.deepEqual(screenDocuments("C:\\a.html\nD:\\b.md").map(d => d.path), ["C:\\a.html", "D:\\b.md"]);
+});
+
+test("double click selects the correct title or path across hard wraps",()=>{
+  const text="① 提案書（68ページ）\n  (clients/20260418_企画/04_納品物/提\n  案書 2026.html)\n\n② 費用の相談（1ページ）\n  (clients/20260418_企画/07_作業記録/費用\n  について.pdf)\n普通の文章";
+  const docs=screenDocuments(text);
+  assert.deepEqual(docs.map(r=>r.path),["clients/20260418_企画/04_納品物/提案書 2026.html","clients/20260418_企画/07_作業記録/費用について.pdf"]);
+  for(const [word,index] of [["提案書",0],["納品物",0],["2026.html",0],["費用の相談",1],["について.pdf",1]] as const)
+    assert.equal(docs.find(r=>text.indexOf(word)>=r.start && text.indexOf(word)<r.end),docs[index]);
+  assert.ok(docs[1].end<text.indexOf("普通の文章"));
+  assert.equal(screenDocuments("普通の文章\nhttps://example.com/a.html\n[link](https://example.org/path.pdf)").length,0);
+  assert.deepEqual(screenDocuments("[表示](docs/test%20file.html)").map(r=>r.path),["docs/test file.html"]);
 });

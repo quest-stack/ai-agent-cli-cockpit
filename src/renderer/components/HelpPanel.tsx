@@ -1,9 +1,13 @@
+import { ReleaseNotes } from "./ReleaseNotes";
 import { X } from "lucide-react";
 
 import { t } from "../../shared/i18n";
 import { isMac, shortcutLabel } from "../platform";
 
 interface HelpPanelProps {
+  notes: boolean;
+  openSettings: (target: "display" | "startup") => void;
+  onSwitch: () => void;
   onClose: () => void;
   version?: string;
 }
@@ -43,7 +47,7 @@ const SHORTCUTS: ShortcutEntry[] = [
   { keys: "Alt + ← → ↑ ↓", what: t("隣のペインへ移動") },
   {
     keys: "Ctrl + C",
-    note: t("設定の KEYS で切り替えます。コピー時は未選択でも中断せず、設定は次回起動時も保持します"),
+    note: t("設定の「キー操作」で切り替えます。コピー時は未選択でも中断せず、設定は次回起動時も保持します"),
     what: t("CLIを中断／選択範囲をコピー"),
   },
   {
@@ -58,20 +62,25 @@ const SHORTCUTS: ShortcutEntry[] = [
   },
 ];
 
-export function HelpPanel({ onClose, version }: HelpPanelProps) {
+export function HelpPanel({ onClose, version, notes, openSettings, onSwitch }: HelpPanelProps) {
+  const title = notes ? t("リリースノート") : t("使い方とショートカット");
   return (
-    <div className="help-overlay" role="dialog">
-      <div className="help-panel">
+    <div className="help-overlay" role="dialog" aria-label={title}>
+      <div className={notes ? "help-panel notes-panel" : "help-panel"} key={title}>
         <header className="help-header">
           <div className="help-heading">
-            <h2>{t("使い方とショートカット")}</h2>
+            <h2>{title}</h2>
             <p className="help-version">{t("現在のバージョン")}<strong>{version ? `v${version}` : t("確認中…")}</strong>
             </p>
           </div>
-          <button aria-label={t("閉じる")} onClick={onClose} type="button">
+          <button type="button" className="notes-switch" onClick={onSwitch}>
+            {notes ? t("使い方とショートカット") : t("リリースノート")}
+          </button>
+          <button autoFocus aria-label={t("閉じる")} onClick={onClose} type="button">
             <X aria-hidden="true" size={16} />
           </button>
         </header>
+        {notes ? <ReleaseNotes openSettings={openSettings} /> : <>
 
         {/*
           表示崩れは頻繁に起きるため、ショートカット一覧に埋もれさせず
@@ -123,6 +132,7 @@ export function HelpPanel({ onClose, version }: HelpPanelProps) {
         </section>
 
         <p className="help-footer">{t("設定（歯車）から使い方ツアーを見直せます。")}</p>
+        </>}
       </div>
     </div>
   );

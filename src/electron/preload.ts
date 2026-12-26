@@ -23,12 +23,14 @@ import type {
 const CHANNELS = {
   previewRequest: "cockpit:preview-request",
   previewChanged: "cockpit:preview-changed",
+  inspectDesk: "cockpit:inspect-desk",
   appVersion: "cockpit:app-version",
   bootstrap: "cockpit:bootstrap",
   clipboardRead: "cockpit:clipboard-read",
   clipboardWriteText: "cockpit:clipboard-write-text",
   diagnosticLog: "cockpit:diagnostic-log",
   gpuRecovered: "cockpit:gpu-recovered",
+  notificationSelect: "cockpit:notification-select",
   notification: "cockpit:notification",
   openExternalWebLink: "cockpit:open-external-web-link",
   projectDirectoryPick: "cockpit:project-directory-pick",
@@ -55,6 +57,7 @@ const api: CockpitApi = {
       return () => ipcRenderer.removeListener(CHANNELS.previewChanged, receive);
     },
   },
+  inspectDesk: (kind,id) => ipcRenderer.invoke(CHANNELS.inspectDesk, kind,id) as Promise<import("../shared/desk").DeskReport>,
   platform: process.platform,
   diagnosticLog: (message) => {
     ipcRenderer.send(CHANNELS.diagnosticLog, message);
@@ -66,8 +69,13 @@ const api: CockpitApi = {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   getRemoteLaunchInbox: () =>
     ipcRenderer.invoke(CHANNELS.remoteLaunchInbox) as Promise<string>,
-  killSession: (sessionId) =>
-    ipcRenderer.invoke(CHANNELS.ptyKill, sessionId) as Promise<void>,
+  killSession: (sessionId, idleConversationId) =>
+    ipcRenderer.invoke(CHANNELS.ptyKill, sessionId, idleConversationId) as Promise<void>,
+  onNotificationSelect: (listener) => {
+    const select = (_event: unknown, id: string) => listener(id);
+    ipcRenderer.on(CHANNELS.notificationSelect, select);
+    return () => { ipcRenderer.removeListener(CHANNELS.notificationSelect, select); };
+  },
   onGpuRecovered: (listener) => {
     const eventListener = (): void => {
       listener();
@@ -144,8 +152,9 @@ const api: CockpitApi = {
   },
   saveWorkspace: (workspace: PersistedWorkspace) =>
     ipcRenderer.invoke(CHANNELS.workspaceSave, workspace) as Promise<void>,
-  showWaitingNotification: (sessionId, title) =>
+  showWaitingNotification: (sessionId, title, idle) =>
     ipcRenderer.invoke(CHANNELS.notification, {
+      idle,
       sessionId,
       title,
     }) as Promise<void>,

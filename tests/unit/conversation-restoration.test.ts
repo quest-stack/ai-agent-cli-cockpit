@@ -37,12 +37,16 @@ test("a provider observation survives stale renderer saves and a storage reload"
   workspace.sessions = [first, second].map((id, index) => ({
     command: "codex", cwd: directory, id: `pane-session-${index}`, projectName: "owned", shouldRestore: true, title: "owned",
   }));
+  workspace.recent = [...workspace.sessions.map(({ id, command, cwd, projectName, title }) => ({
+    sessionId: id, command, cwd, projectName, title, lastUsedAt: Date.now(),
+  })), { command: "codex", cwd: directory, projectName: "owned", title: "owned", lastUsedAt: Date.now() }];
   await store.recordConversation("pane-session-0", { cli: "codex", id: first });
   await store.save(workspace);
   await store.recordConversation("pane-session-1", { cli: "codex", id: second });
   await store.save(workspace);
   await store.flush();
   const reloaded = await new SessionStore(directory).load();
+  assert.deepEqual(reloaded.recent.map(item => item.conversation?.id), [first, second, undefined]);
   assert.deepEqual(reloaded.sessions.map(session => session.conversation?.id), [first, second]);
   assert.deepEqual(JSON.parse(await readFile(join(directory, "session.json"), "utf8")).sessions.map((session: { conversation: { id: string } }) => session.conversation.id), [first, second]);
 });

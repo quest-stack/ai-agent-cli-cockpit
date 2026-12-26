@@ -1,4 +1,5 @@
 import {
+  ListFilter, Maximize2, Minimize2,
   Bell,
   BellOff,
   CircleHelp,
@@ -8,7 +9,9 @@ import {
   ShieldCheck,
   TerminalSquare,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ReviewContext, type ReviewSource } from "./preview/review-context";
+import type { DraftAppender } from "./components/Desk";
 
 import {
   assignSession,
@@ -23,7 +26,8 @@ import {
   splitPane,
   updateSplitRatio,
 } from "../shared/layout";
-import { getCliKind } from "../shared/cli-launch";
+import { palette, planSet, type Workset } from "../shared/worksets";
+import { getCliKind, isGoogle } from "../shared/cli-launch";
 import {
   getDefaultSessionTitle,
   getProjectNameFromPath,
@@ -36,18 +40,30 @@ import {
   closeTabAfterTerminatingSessions,
   getRunningSessionIdsInTab,
   getSessionIdsInTab,
+  sidebarOrder,
 } from "../shared/tab-lifecycle";
 import {
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
 } from "../shared/types";
 
+import { QuickSwitch } from "./components/QuickSwitch";
+import { shortcutLabel } from "./platform";
+import { badge } from "../shared/desk";
+import { label, useReturnSession } from "./components/SessionFlash";
+import { Desk } from "./components/Desk";
+import { ai, intersectEdits, live, sameFolder, shortTitle } from "../shared/desk";
+import "./desk.css";
+const ReviewDialog = lazy(()=>import("./preview/ReviewDialog"));
 import { cockpitApi } from "./bridge";
 import { primaryShortcut } from "./platform";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { markNotesRead, unreadNotes } from "./components/ReleaseNotes";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { HelpPanel } from "./components/HelpPanel";
 import { LogoMark } from "./components/LogoMark";
 import { PaneGrid } from "./components/PaneGrid";
+import type { PinnedFile } from "./preview/Artifacts";
 import { PreviewWorkspace } from "./components/PreviewWorkspace";
 import { SearchOverlay } from "./components/SearchOverlay";
 import { Sidebar } from "./components/Sidebar";
@@ -70,6 +86,8 @@ import type {
   TabState,
   UpdateNotice,
 } from "../shared/types";
+
+import type { DeskIntent } from "./components/SessionActions";
 
 interface PaneCloseTarget {
   tabId: string;
@@ -106,13 +124,14 @@ const REMOTE_PROMPT_SUBMIT_DELAY_MS = 150;
 
 function toPersistedSession(session: SessionState): PersistedSession {
   return {
+    identity: session.identity,
     command: session.command,
     ...(session.conversation !== undefined ? { conversation: session.conversation } : {}),
     cwd: session.cwd,
     id: session.id,
     projectName: session.projectName,
     shouldRestore:
-      session.status !== "exited" && session.status !== "error",
+      !isGoogle(getCliKind(session.command)) && session.status !== "exited" && session.status !== "error",
     ...(session.stopBackgroundProcessesOnExit ? { stopBackgroundProcessesOnExit: true } : {}),
     title: session.title,
   };
@@ -128,7 +147,7 @@ function upsertSessions(
 ): SessionState[] {
   const next = new Map(current.map((session) => [session.id, session]));
   for (const session of additions) {
-    next.set(session.id, session);
+    next.set(session.id, {...session,identity:session.identity ?? next.get(session.id)?.identity});
   }
   return [...next.values()];
 }
@@ -149,12 +168,36 @@ export function App() {
   );
   const [hydrated, setHydrated] = useState(false);
   const [launcherError, setLauncherError] = useState<string>();
+  const [review,setReview]=useState<ReviewSource>();
+  const appendRef=useRef<DraftAppender>(null);
   const [notice, setNotice] = useState<string>();
   const [projects, setProjects] = useState<ProjectCandidate[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [sessions, setSessions] = useState<SessionState[]>([]);
-  const [helpOpen, setHelpOpen] = useState(false);
+  const latestEdits = useRef(new Map<string,string[]>());
+  const [pinnedFile,pinFile]=useState<PinnedFile>();
+  const [edits,setEdits] = useState<Map<string,string[]>>(new Map());
+  const [quick,setQuick] = useState(false);
+  const [focusMode,setFocusMode] = useState(false);
+  const [unread,setUnread] = useState(new Set<string>());
+  const [since,setSince] = useState(new Map<string,number>());
+  const statusRef = useRef(new Map<string,string>());
+  const [menu,setMenu]=useState<{id:string;x:number;y:number}>();
+  const [intent,setIntent]=useState<DeskIntent>();
+  const [deskOpen,showDesk] = useState(false);
+  const setDeskOpen=(open:boolean)=>{if (!open) setIntent(undefined);showDesk(open);};
+  const [closed,setClosed] = useState<{tab:TabState; items:SessionState[]}[]>([]);
+  const [helpView, setHelpView] = useState<"help" | "notes" | null>(null);
+  const helpOpen = helpView !== null;
+  const [showNews, setShowNews] = useState(unreadNotes);
+  function openNotes() {
+    setSettingsOpen(false);
+    setHelpView("notes");
+    setShowNews(false);
+    markNotesRead();
+  }
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTarget, setSettingsTarget] = useState<"display" | "startup">("display");
   // 一時的な表示状態。分割ツリーや保存データには最大化を反映しない。
   const [zoomedTabId, setZoomedTabId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -258,6 +301,24 @@ export function App() {
         return;
       }
       terminalRegistry.write(event.sessionId, event.data, event.bootstrapWritten);
+      const files=event.reportedEdits;
+      if (!files?.length) return;
+      const before = latestEdits.current.get(event.sessionId) ?? [];
+      const added = files.filter(path=>!before.includes(path));
+      if (!added.length) return;
+      latestEdits.current.set(event.sessionId,[...before,...added].slice(-100));
+      setEdits(new Map(latestEdits.current));
+      const source = sessionsRef.current.find(item=>item.id===event.sessionId);
+      if (!source || !live(source)) return;
+      const windows = cockpitApi.platform==="win32";
+      for (const other of sessionsRef.current) {
+        if (source.id===other.id || !live(other) || !sameFolder(source.cwd,other.cwd,windows)) continue;
+        const overlap = intersectEdits(added,latestEdits.current.get(other.id) ?? [],windows);
+        if (overlap.length) {
+          setNotice(t("同じファイルの編集表示があります。")+" "+source.title+" / "+other.title+" · "+overlap[0]);
+          break;
+        }
+      }
     });
     // redrawAll 自体が「間を置いてもう一度」まで面倒を見るので、
     // ここでは呼ぶだけでよい（手動の Ctrl+Shift+R と同じ経路）。
@@ -267,6 +328,12 @@ export function App() {
     const removeStatusListener = cockpitApi.onPtyStatus((event) => {
       if (removedSessionIds.current.has(event.sessionId)) {
         return;
+      }
+      if (event.conversation !== undefined) {
+        setWorkspace(current => current && current.recent.some(item => item.sessionId === event.sessionId)
+          ? { ...current, recent: current.recent.map(item => item.sessionId === event.sessionId
+              ? { ...item, conversation: event.conversation } : item) }
+          : current);
       }
       setSessions((current) =>
         current.map((session) =>
@@ -293,8 +360,8 @@ export function App() {
           if (currentWorkspace?.settings.notificationsEnabled && session) {
             void cockpitApi.showWaitingNotification(
               session.id,
-              `${session.projectName} · ${session.title}`,
-            );
+              `${session.projectName} · ${session.title}`.slice(0,160),
+            ).catch(()=>undefined);
           }
         }
       } else {
@@ -316,9 +383,11 @@ export function App() {
           return;
         }
 
-        const loadedWorkspace = normalizeWorkspaceSessionTitles(
-          payload.workspace,
-        );
+        const loadedWorkspace = normalizeWorkspaceSessionTitles(payload.workspace);
+        for (const saved of loadedWorkspace.sessions) {
+          if (isGoogle(getCliKind(saved.command))) saved.shouldRestore = false;
+        }
+        if (payload.recovered) setNotice(t("前回の正常な保存データを復元しました。必要なタブだけ再開してください。受付フォルダはオフです。"));
         setProjects(payload.projects);
         setWorkspace(loadedWorkspace);
         workspaceRef.current = loadedWorkspace;
@@ -328,6 +397,7 @@ export function App() {
           setNotice(t("会話が記録されていないタブは、履歴から会話を選んでください。記録できた会話は、次回から自動で再開します。"));
         }
 
+        if (payload.interrupted && !payload.recovered) setNotice(t("前回は正常に終了しなかった可能性があります。保存済みの配置を復元しました。未送信の入力は復元できません。"));
         const initialSessions: SessionState[] = loadedWorkspace.sessions.map(
           (session) => ({
             ...session,
@@ -427,6 +497,12 @@ export function App() {
     : undefined;
   const activeSession =
     sessions.find((session) => session.id === activePane?.sessionId) ?? null;
+  const returning = useReturnSession(activeSession?.id);
+  const history = useRef<string[]>([]);
+  useEffect(()=>{
+    const id=activeSession?.id;
+    if (id) history.current=[id,...history.current.filter(other=>other!==id)].slice(0,64);
+  },[activeSession?.id]);
   const tabRenderStates = useMemo(
     () =>
       workspace
@@ -442,6 +518,70 @@ export function App() {
       })) ?? [],
     [sessions, workspace],
   );
+  const modern=workspace?.settings.modernUI === true;
+  useEffect(() => terminalRegistry.setDefaultFontSize(workspace?.settings.terminalFontSize ?? 13), [workspace?.settings.terminalFontSize]);
+  useEffect(()=>terminalRegistry.setShortHistory(!!workspace?.settings.shortHistory),[workspace?.settings.shortHistory]);
+  useEffect(()=>{
+    document.title=modern && activeSession ? activeSession.title+" · "+label(activeSession)+" · "+badge(activeSession.id)+" — CLI Cockpit" : "CLI Cockpit";
+  },[modern,activeSession]);
+  useEffect(()=>{
+    const id=activeSession?.id;
+    const read=()=>{ if(id) setUnread(old=>{
+      if(!old.has(id)) return old;
+      const next=new Set(old); next.delete(id); return next;
+    }); };
+    if (document.hasFocus()) read();
+    window.addEventListener("focus",read);
+    return ()=>window.removeEventListener("focus",read);
+  },[activeSession?.id]);
+  useEffect(()=>{
+    const previous=statusRef.current;
+    const current=new Map(sessions.map(s=>[s.id,s.status]));
+    statusRef.current=current;
+    const now=Date.now();
+    const viewed=document.hasFocus()?activeSession?.id:undefined;
+    const settings=workspaceRef.current?.settings;
+    if (settings?.notificationsEnabled && settings.notifyIdle) {
+      for (const session of sessions) {
+        if(session.id!==viewed && previous.get(session.id)==="busy" && session.status==="idle") {
+          void cockpitApi.showWaitingNotification(session.id,
+            (session.projectName+" · "+session.title).slice(0,160),true).catch(()=>undefined);
+        }
+      }
+    }
+    setSince(old=>new Map(sessions.map(s=>[s.id, previous.get(s.id)===s.status ? old.get(s.id)??now : now])));
+    setUnread(old=>{
+      const next=new Set([...old].filter(id=>current.has(id)));
+      for (const s of sessions) {
+        const prior=previous.get(s.id);
+        if(s.id!==viewed && prior && prior!==s.status && (s.status==="waiting" || s.status==="error" || (prior==="busy" && s.status==="idle"))) next.add(s.id);
+      }
+      return next;
+    });
+  },[sessions,activeSession?.id]);
+  const indicators=useMemo(()=>{
+    if (!modern) return undefined;
+    const byId=new Map(sessions.map(session=>[session.id,session]));
+    return displayTabs.map(tab=>{
+      const ids=getSessionIdsInTab(tab);
+      const active=findPane(tab.root,tab.activePaneId)?.sessionId;
+      const identity=byId.get(active ?? ids[0])?.identity;
+      return {unread:ids.some(id=>unread.has(id)),color:palette[identity?.color ?? -1],mark:identity?.mark,
+        pinned:ids.some(id=>byId.get(id)?.identity?.pinned),ids};
+    });
+  },[displayTabs,sessions,modern,unread]);
+  const sharedPreview=modern && pinnedFile && displayTabs.some(tab=>tab.id===pinnedFile.tabId)?pinnedFile:undefined;
+  const sidebar = useMemo(() => modern ? sidebarOrder(displayTabs, sessions) : undefined,
+    [displayTabs, sessions, modern]);
+  const moveTab = (from: string, to: string) => setWorkspace(old => {
+    if (!old?.settings.modernUI || from === to) return old;
+    const tabs = [...old.tabs];
+    const a = tabs.findIndex(tab => tab.id === from);
+    const b = tabs.findIndex(tab => tab.id === to);
+    if (a < 0 || b < 0) return old;
+    tabs.splice(b, 0, ...tabs.splice(a, 1));
+    return { ...old, tabs };
+  });
   const pinnedProjects = projects.filter(
     (project) => project.source === "pinned",
   );
@@ -529,6 +669,10 @@ export function App() {
     });
   };
 
+  const rememberClosed = (tab:TabState, items:SessionState[]) => {
+    if (items.length) setClosed(current=>[{tab,items},...current].slice(0,10));
+  };
+
   const closeTab = async (tabId: string): Promise<void> => {
     setConfirmingTab(null);
     const currentWorkspace = workspaceRef.current;
@@ -541,6 +685,7 @@ export function App() {
       await closeTabAfterTerminatingSessions({
         killSession: cockpitApi.killSession,
         onClose: (terminatedSessionIds) => {
+          rememberClosed(tab,sessionsRef.current.filter(s=>terminatedSessionIds.includes(s.id)));
           // タブ×で閉じたら、中の全セッションを kill した上でサイドバーの
           // 一覧からも完全に除去する（terminalRegistry・sessions・ペインすべて）。
           // exited として残すと「消したのに残る」違和感＋残骸をクリックできても
@@ -565,6 +710,9 @@ export function App() {
       return;
     }
 
+    if (sessionsRef.current.some(s=>s.identity?.pinned && getSessionIdsInTab(tab).includes(s.id))) {
+      setNotice(t("作業一覧で固定を解除してから閉じてください。")); return;
+    }
     const runningSessionIds = getRunningSessionIdsInTab(
       tab,
       sessionsRef.current,
@@ -641,10 +789,20 @@ export function App() {
       return undefined;
     }
 
+    if (input.conversation) {
+      const open = sessionsRef.current.find(s => s.status !== "exited" && s.status !== "error"
+        && s.conversation?.cli === input.conversation?.cli && s.conversation?.id === input.conversation?.id);
+      if (open) {
+        setZoomedTabId(null);
+        selectSession(open.id);
+        return open.id;
+      }
+    }
     const title = input.title || getDefaultSessionTitle(input.command);
     const request = {
       cols: 100,
       command: input.command,
+      ...(input.conversation ? { conversation: input.conversation, restoreConversation: true } : {}),
       cwd: input.cwd,
       id: createId("session"),
       projectName: input.projectName,
@@ -665,6 +823,8 @@ export function App() {
 
         const recent = [
           {
+            sessionId: result.session.id,
+            conversation: result.session.conversation ?? input.conversation,
             command: result.session.command,
             cwd: result.session.cwd,
             lastUsedAt: Date.now(),
@@ -676,11 +836,12 @@ export function App() {
               !(
                 item.cwd.toLocaleLowerCase("en-US") ===
                   result.session.cwd.toLocaleLowerCase("en-US") &&
-                item.command === result.session.command &&
-                item.title === result.session.title
+                (item.conversation ? item.conversation.id === (result.session.conversation ?? input.conversation)?.id &&
+                  item.conversation.cli === (result.session.conversation ?? input.conversation)?.cli :
+                  item.command === result.session.command && item.title === result.session.title)
               ),
           ),
-        ].slice(0, 20);
+        ].slice(0, 40);
 
         return {
           ...current,
@@ -730,7 +891,11 @@ export function App() {
 
       return result.session.id;
     } catch (error: unknown) {
-      setLauncherError(getErrorMessage(error));
+      const reason=getErrorMessage(error);
+      const hint=/ENOENT|not found|directory|cwd/i.test(reason) ? t("作業フォルダとCLIのインストール先を確認してください。")
+        : /EACCES|EPERM|denied/i.test(reason) ? t("作業フォルダとCLIを開く権限を確認してください。")
+        : t("起動できませんでした。作業フォルダとCLIの設定を確認してください。");
+      setLauncherError(hint+" "+reason);
       return undefined;
     }
   };
@@ -749,9 +914,13 @@ export function App() {
     request: RemoteLaunchRequest,
   ): Promise<void> => {
     const projectName = getProjectNameFromPath(request.cwd);
+    let autoTitle=false;
+    try { autoTitle=window.localStorage.getItem("desk.autoTitle")==="yes"; } catch { /* Use the project name. */ }
+    const launchTitle = request.title || (autoTitle && request.prompt
+      ? shortTitle(request.prompt) : projectName) || projectName;
     const tab = createTab(
       (prefix) => createId(prefix),
-      request.title || projectName,
+      launchTitle,
     );
 
     setWorkspace((current) =>
@@ -768,7 +937,7 @@ export function App() {
       command: request.cli ?? "claude",
       cwd: request.cwd,
       projectName,
-      title: request.title || projectName,
+      title: launchTitle,
     });
 
     if (!sessionId) {
@@ -777,7 +946,7 @@ export function App() {
     }
 
     setNotice(
-      t("受け取った依頼から「{value0}」を起動しました", { value0: request.title || projectName }),
+      t("受け取った依頼から「{value0}」を起動しました", { value0: launchTitle }),
     );
 
     if (request.prompt !== undefined) {
@@ -844,7 +1013,42 @@ export function App() {
     }
   };
 
+  const restoreSet = (set:Workset):string => {
+    const current=workspaceRef.current;
+    if (!current) return t("作業セットを開けません。");
+    const plan=planSet(set,current.tabs,sessionsRef.current);
+    if (!plan) return t("タブまたは端末の上限を超えます。");
+    if (!plan.active) return t("同じタブまたは会話が開いています。");
+    for (const s of plan.items) removedSessionIds.current.delete(s.id);
+    setClosed(old=>old.filter(entry=>!plan.items.some(s=>entry.items.some(item=>item.id===s.id))));
+    setSessions(old=>upsertSessions(old,plan.items.map(s=>({...s,shouldRestore:false,status:"exited",startedAt:Date.now()}))));
+    const id=plan.active;
+    setWorkspace(old=>old?{...old,tabs:[...old.tabs,...plan.added],activeTabId:id}:old);
+    setDeskOpen(false);
+    setNotice(t("配置を復元しました。端末は必要なものだけ再開してください。重複で除外したタブ {value0} 件",{value0:plan.skipped}));
+    return "";
+  };
+
+  const reopen = (index=0):void => {
+    const entry = closed[index];
+    if (!entry || entry.items.some(s=>sessionsRef.current.some(old=>old.id===s.id))) return;
+    setClosed(current=>current.filter(item=>item!==entry));
+    setDeskOpen(false);
+    for (const s of entry.items) removedSessionIds.current.delete(s.id);
+    setSessions(current=>upsertSessions(current,entry.items.map(s=>({...s,status:"exited",shouldRestore:false}))));
+    setWorkspace(current=>current ? {...current,activeTabId:entry.tab.id,
+      tabs:[...current.tabs.filter(tab=>current.tabs.length>1 || getSessionIdsInTab(tab).length>0 || collectPanes(tab.root).length>1),entry.tab]} : current);
+    // Restore the layout for every pane. Never rerun arbitrary shell commands.
+    for (const s of entry.items) if (ai(s) && live(s) && s.conversation) {
+      void cockpitApi.spawnSession({...toPersistedSession(s),cols:100,rows:30,restoreConversation:true})
+        .then(({session})=>setSessions(current=>current.map(item=>item.id===session.id ? {...session,identity:item.identity} : item)))
+        .catch(()=>setNotice(t("会話を再開できませんでした。タブから再試行できます。")));
+    }
+  };
+
   const renameSession = (sessionId: string, title: string): void => {
+    if (title.trim()) setWorkspace(current => current ? { ...current, recent: current.recent.map(item =>
+      item.sessionId === sessionId ? { ...item, title: title.trim() } : item) } : current);
     setSessions((current) =>
       renameSessionTitle(current, sessionId, title),
     );
@@ -867,7 +1071,11 @@ export function App() {
             return next;
           });
         },
-        onRemove: (sessionId) => removeSession(sessionId, pane),
+        onRemove: (sessionId) => {
+          const tab = createTab(createId,session.title.slice(0,100));
+          rememberClosed({...tab,root:assignSession(tab.root,tab.activePaneId,sessionId)},[session]);
+          removeSession(sessionId,pane);
+        },
         sessionId: session.id,
       });
     } catch (error: unknown) {
@@ -876,6 +1084,7 @@ export function App() {
   };
 
   const requestCloseSession = (session: SessionState, pane?: PaneCloseTarget): void => {
+    if (session.identity?.pinned) {setNotice(t("作業一覧で固定を解除してから閉じてください。"));return;}
     if (session.status === "exited" || session.status === "error") {
       if (pane && cockpitApi.platform === "win32") {
         setConfirmingSession({ session, pane });
@@ -908,6 +1117,7 @@ export function App() {
     );
     setZoomedTabId((current) => current === sessionTab?.id ? null : current);
     removedSessionIds.current.add(sessionId);
+    if (latestEdits.current.delete(sessionId)) setEdits(new Map(latestEdits.current));
     terminalRegistry.remove(sessionId);
     setSessions((current) =>
       current.filter((session) => session.id !== sessionId),
@@ -1006,6 +1216,8 @@ export function App() {
               activeTabId: tabs[0].id,
               recent: [
                 ...launched.map((session) => ({
+                  sessionId: session.id,
+                  conversation: session.conversation,
                   command: session.command,
                   cwd: session.cwd,
                   lastUsedAt: Date.now(),
@@ -1013,7 +1225,7 @@ export function App() {
                   title: session.title,
                 })),
                 ...current.recent,
-              ].slice(0, 20),
+              ].slice(0, 40),
               tabs: [...current.tabs, ...tabs],
             }
           : current,
@@ -1240,10 +1452,15 @@ export function App() {
     }
   };
 
+  useEffect(()=>cockpitApi.onNotificationSelect?.(id=>{
+    if (document.querySelector("dialog[open]") || confirmingSession || confirmingTab || tourOpen || helpOpen || searchOpen || settingsOpen) return;
+    if (!workspaceRef.current?.tabs.some(tab=>findPaneBySession(tab.root,id))) return;
+    setZoomedTabId(null); selectSession(id);
+  }),[confirmingSession,confirmingTab,tourOpen,helpOpen,searchOpen,settingsOpen]);
   useEffect(() => {
     const handleKeyboard = (event: KeyboardEvent): void => {
       // 確認中のキーはダイアログに任せ、背面のタブ・ペインを操作しない。
-      if (confirmingSession || confirmingTab) {
+      if (review || settingsOpen || menu || quick || deskOpen || confirmingSession || confirmingTab || (helpOpen && document.querySelector(".desk-tour[open]"))) {
         return;
       }
       if (tourOpen) {
@@ -1271,12 +1488,12 @@ export function App() {
       // 表示が崩れて操作に迷っているときこそ開きたいため。
       if (event.key === "F1") {
         event.preventDefault();
-        setHelpOpen((value) => !value);
+        setHelpView(value => value ? null : "help");
         return;
       }
       if (event.key === "Escape" && helpOpen) {
         event.preventDefault();
-        setHelpOpen(false);
+        setHelpView(null);
         return;
       }
 
@@ -1284,6 +1501,25 @@ export function App() {
         return;
       }
 
+      if (workspace.settings.modernUI && primaryShortcut(event) && event.shiftKey && event.key.toLowerCase()==="k" &&
+        !event.isComposing && !searchOpen && !settingsOpen && !helpOpen && !document.querySelector("dialog[open]")) {
+        event.preventDefault(); event.stopPropagation();
+        if (!event.repeat) setQuick(true);
+        return;
+      }
+      if (workspace.settings.modernUI && primaryShortcut(event) && event.shiftKey && event.key.toLowerCase()==="j" &&
+        !event.isComposing && !searchOpen && !settingsOpen && !helpOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        const previous=history.current.find(id=>id!==history.current[0] && sessionsRef.current.some(s=>s.id===id));
+        if (previous && !event.repeat) {setZoomedTabId(null);selectSession(previous);}
+        return;
+      }
+      if ((cockpitApi.platform==="darwin"?event.metaKey:event.ctrlKey) && event.shiftKey && event.altKey && !event.isComposing && event.key.toLowerCase()==="t") {
+        event.preventDefault();
+        if (!event.repeat && !helpOpen && !searchOpen && !settingsOpen) reopen();
+        return;
+      }
       if (primaryShortcut(event) && event.shiftKey && event.key === "Enter") {
         if (event.isComposing || helpOpen || searchOpen || settingsOpen) {
           return;
@@ -1383,6 +1619,11 @@ export function App() {
     return () => window.removeEventListener("keydown", handleKeyboard, true);
   }, [
     activeTab,
+    quick,
+    menu,
+    review,
+    deskOpen,
+    closed,
     completeTour,
     confirmingSession,
     confirmingTab,
@@ -1403,7 +1644,10 @@ export function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={"app-shell"+(modern?" modern":"")+(focusMode?" focus-mode":"")}>
+      {quick && <QuickSwitch sessions={sessions.filter(s=>workspace.tabs.some(tab=>findPaneBySession(tab.root,s.id)))}
+        active={activeSession?.id} since={since} unread={unread} close={()=>setQuick(false)}
+        select={id=>{setQuick(false);setZoomedTabId(null);selectSession(id);}}/>}
       <header className="title-bar">
         <div className="drag-region">
           <span className="title-wordmark">CLI Cockpit</span>
@@ -1413,6 +1657,12 @@ export function App() {
           </span>
         </div>
         <div className="title-actions">
+          {showNews && !tourOpen && <button type="button" className="news-button" onClick={openNotes}
+            title={t("リリースノート")}>{t("新機能")}</button>}
+          {modern && <>
+            <button type="button" aria-label={t("作業を切り替え")} title={t("作業を切り替え")+" · "+shortcutLabel("Ctrl+Shift+K")} onClick={()=>setQuick(true)}><ListFilter size={15}/></button>
+            <button type="button" aria-pressed={focusMode} aria-label={t("集中モード")} title={focusMode ? t("集中モードを終了") : t("集中モード · タブや操作欄を隠す")} onClick={()=>setFocusMode(v=>!v)}>{focusMode ? <Minimize2 size={15}/> : <Maximize2 size={15}/>}</button>
+          </>}
           <button
             aria-label={t("全ペイン検索")}
             onClick={() => setSearchOpen(true)}
@@ -1423,7 +1673,7 @@ export function App() {
           </button>
           <button
             aria-label={t("使い方とショートカット")}
-            onClick={() => setHelpOpen(true)}
+            onClick={() => setHelpView("help")}
             title={t("使い方とショートカット (F1)")}
             type="button"
           >
@@ -1465,105 +1715,26 @@ export function App() {
             aria-expanded={settingsOpen}
             aria-label={t("設定")}
             data-tour-target="settings"
-            onClick={() => setSettingsOpen((value) => !value)}
+            onClick={() => { setSettingsTarget("display"); setSettingsOpen(true); }}
             title={t("設定")}
             type="button"
           >
             <Settings aria-hidden="true" size={15} />
           </button>
         </div>
-        {settingsOpen && (
-          <div className="settings-popover">
-            <div className="settings-app-version">
-              <div>
-                <strong>CLI Cockpit</strong>
-                <span>{t("現在のバージョン")} · {t("日本語版")}</span>
-              </div>
-              <b>{appVersion ? `v${appVersion}` : t("確認中…")}</b>
-            </div>
-            <span>SESSION SAFETY</span>
-            <p>{t("起動中のセッションは、入力待ち・待機中も終了前に確認します。")}</p>
-            <span>KEYS</span>
-            <label>
-              <input
-                checked={workspace.settings.enterInsertsNewline}
-                onChange={(event) =>
-                  setWorkspace((current) =>
-                    current
-                      ? {
-                          ...current,
-                          settings: {
-                            ...current.settings,
-                            enterInsertsNewline: event.target.checked,
-                          },
-                        }
-                      : current,
-                  )
-                }
-                type="checkbox"
-              />{t("Enter で改行する")}</label>
-            <p>{t("送信は Shift+Enter になります。チャット欄と同じ感覚で書けます。 この設定は Cockpit の中だけで効き、CLI の設定ファイルは 変更しません。")}</p>
-            <label>
-              <input
-                checked={workspace.settings.ctrlCCopies}
-                data-testid="ctrl-c-toggle"
-                onChange={(event) =>
-                  setWorkspace((current) =>
-                    current
-                      ? {
-                          ...current,
-                          settings: {
-                            ...current.settings,
-                            ctrlCCopies: event.target.checked,
-                          },
-                        }
-                      : current,
-                  )
-                }
-                type="checkbox"
-              />{t("Ctrl+C で選択範囲をコピーする")}</label>
-            <p>{t("オフでは CLI を中断します。オンでは選択範囲だけをコピーし、未選択時は何もしません。")}</p>
-            <span>REMOTE LAUNCH</span>
-            <label>
-              <input
-                checked={workspace.settings.remoteLaunchEnabled}
-                onChange={(event) =>
-                  setWorkspace((current) =>
-                    current
-                      ? {
-                          ...current,
-                          settings: {
-                            ...current.settings,
-                            remoteLaunchEnabled: event.target.checked,
-                          },
-                        }
-                      : current,
-                  )
-                }
-                type="checkbox"
-              />{t("受け取った依頼でセッションを起動する")}</label>
-            <p>{t("inbox フォルダに置かれた依頼から Claude Code または Codex を起動します。起動先は依頼の cli で指定し、省略時は Claude Code です。そのフォルダに書ける相手は、この PC で作業を開始できます。")}</p>
-            {remoteLaunchInbox && (
-              <div className="settings-inbox">
-                <code>{remoteLaunchInbox}</code>
-                <button
-                  onClick={() => {
-                    void cockpitApi.writeClipboardText(remoteLaunchInbox);
-                    setNotice(t("受付フォルダのパスをコピーしました"));
-                  }}
-                  type="button"
-                >{t("パスをコピー")}</button>
-              </div>
-            )}
-            <button
-              className="settings-tour-button"
-              onClick={showTour}
-              type="button"
-            >
-              <CircleHelp aria-hidden="true" size={14} />{t("使い方ツアーを見る")}</button>
-          </div>
-        )}
       </header>
+      {settingsOpen && <SettingsDialog initialTab={settingsTarget}
+        settings={workspace.settings}
+        version={appVersion}
+        inbox={remoteLaunchInbox}
+        onChange={patch => {
+          if (patch.modernUI === false) pinFile(undefined);
+          setWorkspace(old => old ? {...old, settings: {...old.settings, ...patch}} : old);
+        }}
+        onClose={() => setSettingsOpen(false)}
+        onTour={showTour}
+        onNotes={openNotes}
+      />}
 
       {availableUpdate && (
         <aside
@@ -1603,19 +1774,58 @@ export function App() {
           onCloseSession={requestCloseSession}
           onLaunchPinned={launchPinned}
           onNewSession={newTab}
-          onRemoveSession={removeSession}
+          reopen={reopen} recentTitle={closed[0]?.items[0]?.title}
+          menu={menu} setMenu={setMenu} unread={unread} since={since}
+          compact={!!workspace.settings.compactSidebar} grouped={!!workspace.settings.groupSidebar}
+          identify={(id,identity)=>setSessions(old=>old.map(s=>s.id===id?{...s,identity}:s))}
+          openDesk={request=>{setIntent(request);setDeskOpen(true);}}
+          newChat={(item,provider)=>{
+            const command=provider??getCliKind(item.command);
+            if (!command || command==="powershell" || command==="shell") return;
+            const title=t("新しい会話 · {value0}",{value0:item.title}).slice(0,100);
+            const tab=createTab(createId,title);
+            setZoomedTabId(null);
+            setWorkspace(old=>old?{...old,activeTabId:tab.id,tabs:[...old.tabs,tab]}:old);
+            void startSession(tab.id,tab.activePaneId,{command,title,cwd:item.cwd,projectName:item.projectName,
+              stopBackgroundProcessesOnExit:item.stopBackgroundProcessesOnExit});
+          }}
           onRenameSession={renameSession}
           onRestartSession={restartSession}
           onResize={resizeSidebar}
           onSelectSession={selectSession}
           onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
           pinnedProjects={pinnedProjects}
-          sessions={sessions}
+          sessions={sidebar?.ordered ?? sessions}
+          tabBySession={sidebar?.tabBySession}
+          onMoveTab={moveTab}
           width={workspace.settings.sidebarWidth}
         />
 
+        {review && <Suspense fallback={null}><ReviewDialog review={review} sessions={sessions}
+          close={()=>setReview(undefined)}
+          deliver={(item,text,direct)=>{
+            if(direct){
+              if(item.status!=="idle") return false;
+              const terminal=terminalRegistry.ensure(item.id);
+              if(!terminal.readyForDraft() || !terminal.pasteDraft(text)) return false;
+              setZoomedTabId(null);selectSession(item.id);
+              setNotice(t("端末に貼り付けました。内容を確認して送信してください。"));
+            } else {
+              if(!appendRef.current?.(item.id,text)) return false;
+              setFocusMode(false);
+              setIntent({session:item,action:"draft"});setDeskOpen(true);
+            }
+            setReview(undefined);
+            return true;
+          }}/></Suspense>}
+        <ReviewContext.Provider value={setReview}>
         <main className="main-stage">
           <div className="session-toolbar">
+            <Desk appendRef={appendRef} intent={intent} version={appVersion} showTrigger={modern || sessions.some(s=>s.identity?.pinned)} tabs={workspace.tabs} activeTab={activeTab.id} restoreSet={restoreSet}
+              identify={(id,identity)=>setSessions(old=>old.map(s=>s.id===id?{...s,identity}:s))}
+              edits={edits} sessions={sessions} active={activeSession} open={deskOpen} setOpen={setDeskOpen}
+              closedTitles={closed.map(entry=>entry.items.map(item=>item.title).join(" / "))} reopen={reopen} notify={setNotice}
+              select={id=>{setZoomedTabId(null);selectSession(id);}} restart={restartSession} rename={renameSession}/>
             <div className="active-session-summary">
               {activeSession ? (
                 <>
@@ -1651,6 +1861,8 @@ export function App() {
             }
             onClose={requestCloseTab}
             onNew={newTab}
+            onMove={moveTab}
+            indicators={indicators}
             tabs={displayTabs}
           />
 
@@ -1667,11 +1879,13 @@ export function App() {
                 key={tab.id}
                 role="tabpanel"
               >
-                <PreviewWorkspace active={active} tabId={tab.id}
+                <PreviewWorkspace focusMode={modern && focusMode} tabName={displayTabs.find(item=>item.id===tab.id)?.title} pinned={sharedPreview} pin={modern?pinFile:undefined} active={active} tabId={tab.id} currentSession={findPane(tab.root,tab.activePaneId)?.sessionId ?? undefined}
                   onOpen={() => { if (window.innerWidth < 900) setSidebarCollapsed(true); }}
                   sessionIds={collectPanes(tab.root).flatMap((pane) => pane.sessionId ? [pane.sessionId] : [])}
-                  suspended={helpOpen || settingsOpen || searchOpen || tourOpen || Boolean(confirmingSession) || Boolean(confirmingTab)}>
+                  suspended={!!review || !!menu || quick || deskOpen || helpOpen || settingsOpen || searchOpen || tourOpen || Boolean(confirmingSession) || Boolean(confirmingTab)}>
                 {(cliVisible) => <PaneGrid
+                  previous={sessions.find(s=>s.id===returning.previousId)}
+                  onReturn={id=>{ returning.dismiss(); setZoomedTabId(null); selectSession(id); }}
                   activePaneId={tab.activePaneId}
                   closingSessionIds={closingSessionIds}
                   launcherError={active ? launcherError : undefined}
@@ -1735,6 +1949,7 @@ export function App() {
             ))}
           </div>
         </main>
+        </ReviewContext.Provider>
       </div>
 
       {searchOpen && (
@@ -1746,7 +1961,10 @@ export function App() {
       )}
       {helpOpen && (
         <HelpPanel
-          onClose={() => setHelpOpen(false)}
+          notes={helpView === "notes"}
+          openSettings={target => { setHelpView(null); setSettingsTarget(target); setSettingsOpen(true); }}
+          onSwitch={() => helpView === "notes" ? setHelpView("help") : openNotes()}
+          onClose={() => setHelpView(null)}
           version={appVersion}
         />
       )}
@@ -1781,7 +1999,7 @@ export function App() {
           {notice}
         </button>
       )}
-      {tourOpen && <TourOverlay onComplete={completeTour} />}
+      {tourOpen && <TourOverlay modern={modern} onComplete={completeTour} />}
     </div>
   );
 }

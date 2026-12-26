@@ -1,3 +1,4 @@
+import { palette } from "../../shared/worksets";
 import {
   Columns2,
   Maximize2,
@@ -7,6 +8,8 @@ import {
   X,
 } from "lucide-react";
 
+import { SessionFlash } from "./SessionFlash";
+import { badge, live } from "../../shared/desk";
 import { findPane } from "../../shared/layout";
 
 import { Launcher } from "./Launcher";
@@ -28,6 +31,8 @@ import type {
 } from "../../shared/types";
 
 interface PaneGridProps {
+  previous?:SessionState;
+  onReturn:(id:string)=>void;
   activePaneId: string;
   closingSessionIds: ReadonlySet<string>;
   launcherError?: string;
@@ -169,6 +174,7 @@ export function PaneGrid(props: PaneGridProps) {
     <section
       aria-label={session ? t("{value0} ターミナル", { value0: session.title }) : t("新規セッション")}
       className={`terminal-pane ${active ? "is-active" : ""}`}
+      style={{borderColor:settings.modernUI ? palette[session?.identity?.color ?? -1] : undefined}}
       data-pane-id={node.id}
       data-testid={`pane-${node.id}`}
       data-zoomed={maximized ? "true" : undefined}
@@ -176,13 +182,14 @@ export function PaneGrid(props: PaneGridProps) {
     >
       {session ? (
         <>
+          {settings.modernUI && active && !closing && live(session) && <SessionFlash session={session} previous={props.previous} onReturn={props.onReturn} key={session.id}/>}
           <header className="pane-header">
             <div className="pane-identity">
               <StatusDot status={session.status} />
               <TerminalIcon aria-hidden="true" size={14} />
               <span title={`${session.title} · ${session.projectName}`}>
-                <strong>{session.title}</strong>
-                <small> · {session.projectName}</small>
+                <strong>{settings.modernUI && session.identity?.mark}{session.title}</strong>
+                <small> · {session.projectName} · {badge(session.id)}</small>
               </span>
             </div>
             <div className="pane-meta">
@@ -253,6 +260,13 @@ export function PaneGrid(props: PaneGridProps) {
               visible={visible}
             />
           )}
+          {settings.modernUI && !closing && live(session) && (
+            <div className="input-destination" title={session.title}>
+              {active && <span>{t("入力先")}</span>}
+              <strong><bdi>{session.identity?.mark}{session.title}</bdi></strong>
+              <small>{session.command} · {badge(session.id)}</small>
+            </div>
+          )}
           {!closing &&
             (session.status === "exited" || session.status === "error") && (
             <div className="exited-banner" role="status">
@@ -302,6 +316,7 @@ export function PaneGrid(props: PaneGridProps) {
             onTogglePin={onTogglePin}
             projects={projects}
             recent={recent}
+            sessions={sessions}
             settings={settings}
           />
         </div>

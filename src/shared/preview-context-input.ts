@@ -1,4 +1,4 @@
-import { isPreviewContextFile } from "./preview-paths";
+import { isPreviewContextFile, previewPaths } from "./preview-paths";
 
 const contextName = "(?:agents(?:\\.override)?|claude(?:\\.local)?|design|skill|current_status|handoff(?:[_-][a-z0-9_-]+)?|readme(?:\\.[a-z]{2}(?:-[a-z]{2})?)?)\\.md";
 
@@ -20,15 +20,19 @@ function contextPaths(text: string): string[] {
 
 /** Local heuristics on submitted user input only; never infer requests from CLI output. */
 export function requestedContextPaths(text: string): string[] {
-  const positive = /(?:確認|修正|編集|変更|更新|見直|レビュー|チェック|表示|開|見せ|見て|見たい|読|直|治|\b(?:read|review|check|inspect|edit|change|modify|revise|fix|update|show|display|open|cat|type|get-content|less|more|vim|nano)\b)/iu;
-  const negative = /(?:開|表示|確認|見|読|修正|編集|変更|更新|触|治).{0,12}(?:ない|なく|不要|せず|禁止)|そのまま|対象外|除外|不要|(?:do\s+not|don't|never)\s+(?:open|read|show|display|edit|change|modify|revise|update|check|inspect)|\b(?:skip|ignore)\b|\bleave\b.{0,64}\balone\b/iu;
+  const positive = /(?:プレビュー|\bpreview\b|確認|修正|編集|変更|更新|見直|レビュー|チェック|表示|開|見せ|見て|見たい|読|直|治|\b(?:read|review|check|inspect|edit|change|modify|revise|fix|update|show|display|open|cat|type|get-content|less|more|vim|nano)\b)/iu;
+  const negative = /(?:プレビュー|開|表示|確認|見|読|修正|編集|変更|更新|触|治).{0,12}(?:ない|なく|不要|せず|禁止)|そのまま|対象外|除外|不要|(?:do\s+not|don't|never)\s+(?:preview|open|read|show|display|edit|change|modify|revise|update|check|inspect)|\b(?:skip|ignore)\b|\bleave\b.{0,64}\balone\b/iu;
   const clauses = text.split(/[。\n;；、]|\bbut\b/iu);
   if (!clauses.some((clause) => positive.test(clause) && !negative.test(clause))) return [];
   const key = (path: string): string => path.replaceAll("\\", "/").toLowerCase();
-  const excluded = new Set(clauses.filter((clause) => negative.test(clause)).flatMap(contextPaths).map(key));
+  const excluded = new Set(clauses.filter((clause) => negative.test(clause)).flatMap(clause=>[...contextPaths(clause),...previewPaths(clause.replace(/^\s*(?:ただし|但し)\s*/u,"").replace(/を(?:開かない|表示しない|見せない).*$/u,""),true)]).map(key));
   return [...new Set(clauses.flatMap((clause) => {
     if (negative.test(clause)) return [];
     const paths = contextPaths(clause);
+    if (/(?:プレビュー|開いて|見せて|表示して|\b(?:open|show|display|preview)\b)/iu.test(clause)) {
+      paths.push(...previewPaths(clause,true).filter(path=>/\.(?:html?|md|png|jpe?g|webp|gif|svg|pdf|mp4|txt|csv|tsv)$/iu.test(path)));
+      return paths;
+    }
     if (positive.test(clause)) return paths;
     // A filename-only list item can share the instruction in the next clause.
     let remainder = clause;

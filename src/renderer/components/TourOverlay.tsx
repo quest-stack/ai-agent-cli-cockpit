@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 
 import {
   TOUR_STEPS,
+  MODERN_TOUR_STEPS,
   advanceTour,
   createTourProgress,
   isLastTourStep,
@@ -17,6 +18,7 @@ import type {
 } from "react";
 
 interface TourOverlayProps {
+  modern:boolean;
   onComplete: () => void;
 }
 
@@ -102,15 +104,16 @@ function getCardPosition(
   };
 }
 
-export function TourOverlay({ onComplete }: TourOverlayProps) {
+export function TourOverlay({ modern,onComplete }: TourOverlayProps) {
   const [progress, setProgress] = useState(createTourProgress);
   const [geometry, setGeometry] = useState<TourGeometry>({
     card: null,
     spotlight: null,
   });
   const cardRef = useRef<HTMLElement>(null);
-  const step = TOUR_STEPS[progress.stepIndex];
-  const lastStep = isLastTourStep(progress.stepIndex);
+  const steps=modern?MODERN_TOUR_STEPS:TOUR_STEPS;
+  const step = steps[progress.stepIndex];
+  const lastStep = isLastTourStep(progress.stepIndex,steps.length);
 
   useLayoutEffect(() => {
     const updateGeometry = (): void => {
@@ -178,7 +181,7 @@ export function TourOverlay({ onComplete }: TourOverlayProps) {
   }, [progress.stepIndex, step.target]);
 
   const handleAdvance = (): void => {
-    const next = advanceTour(progress);
+    const next = advanceTour(progress,steps.length);
     if (next.completed) {
       onComplete();
       return;
@@ -263,10 +266,10 @@ export function TourOverlay({ onComplete }: TourOverlayProps) {
             <h2 id="tour-title">{step.title}</h2>
           </div>
           <span
-            aria-label={`${progress.stepIndex + 1} / ${TOUR_STEPS.length}`}
+            aria-label={`${progress.stepIndex + 1} / ${steps.length}`}
             className="tour-progress"
           >
-            {progress.stepIndex + 1} / {TOUR_STEPS.length}
+            {progress.stepIndex + 1} / {steps.length}
           </span>
         </div>
 
@@ -277,7 +280,7 @@ export function TourOverlay({ onComplete }: TourOverlayProps) {
         </div>
 
         <div aria-hidden="true" className="tour-step-markers">
-          {TOUR_STEPS.map((tourStep, index) => (
+          {steps.map((tourStep, index) => (
             <span
               className={index === progress.stepIndex ? "is-active" : ""}
               key={tourStep.id}
@@ -295,7 +298,7 @@ export function TourOverlay({ onComplete }: TourOverlayProps) {
             <button
               className="tour-secondary"
               disabled={progress.stepIndex === 0}
-              onClick={() => setProgress(retreatTour(progress))}
+              onClick={() => setProgress(retreatTour(progress,steps.length))}
               type="button"
             >{t("戻る")}</button>
             <button

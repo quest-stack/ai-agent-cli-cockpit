@@ -145,6 +145,7 @@ test("入れ替え時: 素の Enter が改行、Shift+Enter が送信になる",
       void api;
     });
     await page.getByRole("button", { name: /設定|Settings/u }).first().click();
+    await page.getByTestId("settings-keys").click();
     const toggle = page.getByLabel(/Enter.*改行|改行.*Enter/u).first();
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.check();

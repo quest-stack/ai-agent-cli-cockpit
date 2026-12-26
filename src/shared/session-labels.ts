@@ -71,6 +71,8 @@ export function getDefaultSessionTitle(command: string): string {
   if (cli === "codex") {
     return "Codex";
   }
+  if (cli === "agy") return "Antigravity";
+  if (cli === "gemini") return "Gemini CLI";
   if (cli === "powershell") {
     return "PowerShell";
   }

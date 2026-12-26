@@ -1,7 +1,17 @@
 import { z } from "zod";
 
+export function validExcelRange(value:string):boolean {
+  if(!/^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/u.test(value)) return false;
+  const [a,b=a]=value.split(":").map(address=>{
+    const letters=address.replace(/\d/gu,"");
+    return {column:[...letters].reduce((v,c)=>v*26+c.charCodeAt(0)-64,0),row:Number(address.slice(letters.length))};
+  });
+  return a.column<=b.column && a.row<=b.row && b.row<=1048576 && b.column<=16384 &&
+    (b.column-a.column+1)*(b.row-a.row+1)<=100;
+}
+export const officeFile = (source: string): boolean => !source.includes("://") && /\.(?:docx|xlsx|pptx)$/iu.test(source);
 export const previewId = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/u);
-export const previewKinds = ["web", "markdown", "image", "pdf", "video"] as const;
+export const previewKinds = ["web", "markdown", "image", "pdf", "video", "office"] as const;
 export type PreviewKind = (typeof previewKinds)[number];
 export function localPreviewUrl(input: string): string | null {
   try {
@@ -42,10 +52,19 @@ export function previewFrame(box: z.infer<typeof bounds>, viewport?: PreviewView
 }
 export const previewRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("list"), tabId: previewId }),
-  z.object({ action: z.literal("pick"), tabId: previewId }),
-  z.object({ action: z.literal("pick-site"), tabId: previewId }),
-  z.object({ action: z.literal("add"), tabId: previewId, source: z.string().min(1).max(2048), siteRoot: z.string().min(1).max(2048).optional() }),
+  z.object({ action: z.literal("pick"), tabId: previewId, sessionId: previewId.optional() }),
+  z.object({ action: z.literal("pick-site"), tabId: previewId, sessionId: previewId.optional() }),
+  z.object({ action: z.literal("add"), printOffice:z.boolean().optional(), officeConfirmed: z.boolean().optional(), tabId: previewId, source: z.string().min(1).max(2048), siteRoot: z.string().min(1).max(2048).optional() }),
   z.object({ action: z.literal("remove"), tabId: previewId, targetId: previewId }),
+  z.object({ action: z.literal("popout"), tabId: previewId, targetId: previewId }).strict(),
+  z.object({ action: z.literal("save-office-copy"), tabId: previewId, targetId: previewId }).strict(),
+  z.object({ action: z.literal("open-office"), tabId: previewId, targetId: previewId }).strict(),
+  z.object({ action: z.literal("read-markup"), tabId: previewId, targetId: previewId, path:z.string().max(2048) }).strict(),
+  z.object({ action: z.literal("sheet"), tabId: previewId, targetId: previewId, sheet:z.string().max(31), range:z.string().max(21).refine(validExcelRange).optional() }).strict(),
+  z.object({ action: z.literal("markup"), tabId: previewId, targetId: previewId, revision: z.number().int().nonnegative(),
+    image: z.string().max(16*1024*1024).startsWith("data:image/png;base64,") }).strict(),
+  z.object({ action: z.literal("reveal"), tabId: previewId, targetId: previewId }).strict(),
+  z.object({ action: z.literal("find"), tabId: previewId, targetId: previewId, text: z.string().max(256), forward: z.boolean() }).strict(),
   z.object({ action: z.literal("refresh"), tabId: previewId, targetId: previewId }),
   z.object({ action: z.literal("capture"), tabId: previewId, targetId: previewId, position: capturePosition.optional(), baseline: z.boolean().optional(), viewport: previewViewportSchema.optional() }),
   z.object({ action: z.literal("screenshot"), tabId: previewId, targetId: previewId, destination: z.enum(["clipboard", "file"]) }).strict(),
@@ -53,15 +72,20 @@ export const previewRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("hide-review"), tabId: previewId, targetId: previewId }),
   z.object({ action: z.literal("history"), tabId: previewId, targetId: previewId }),
   z.object({ action: z.literal("compare-versions"), tabId: previewId, targetId: previewId, beforeId: previewId, afterId: previewId }),
-  z.object({ action: z.literal("discover"), tabId: previewId, sessionId: previewId, paths: z.array(z.string().min(1).max(2048)).min(1).max(12) }),
+  z.object({ action: z.literal("discover"), tabId: previewId, sessionId: previewId, manual: z.boolean().optional(), attachments:z.array(z.string().min(1).max(255)).max(12).optional(), paths: z.array(z.string().min(1).max(2048)).min(1).max(12) }),
   z.object({ action: z.literal("present"), tabId: previewId, targetId: previewId, bounds, viewport: previewViewportSchema.optional() }),
   z.object({ action: z.literal("hide"), tabId: previewId }),
   z.object({ action: z.literal("clear"), tabId: previewId }),
 ]);
 export type PreviewRequest = z.infer<typeof previewRequestSchema>;
 export interface PreviewTarget {
+  detached?: boolean;
   id: string;
   kind: PreviewKind;
+  sheets?: string[];
+  range?: string;
+  formulas?: string[];
+  sheet?: string;
   name: string;
   source: string;
   siteRoot?: string;
@@ -80,10 +104,10 @@ export interface PreviewCapture {
   page?: { changedElements: number; versionId?: string };
   pdf?: { page?: number; zoom?: number; ignoredTop: number };
 }
-export interface PreviewFileCandidate { source: string; label: string; labels?: string[]; kind: PreviewKind; siteRoot?: string }
+export interface PreviewFileCandidate { source: string; label: string; labels?: string[]; kind: PreviewKind; outsideWorkspace?: true; siteRoot?: string }
 export interface PreviewVersion { id: string; sequence: number; capturedAt: number }
 export interface PreviewVersionComparison { before: PreviewCapture; after: PreviewCapture; changedElements: number }
-export type PreviewResult = { ok: true; value: PreviewSnapshot; capture?: PreviewCapture; versions?: PreviewVersion[]; comparison?: PreviewVersionComparison; screenshot?: { width: number; height: number; destination: "clipboard" | "file"; canceled?: boolean }; discovery?: { files: PreviewFileCandidate[]; unresolved: boolean } } | { ok: false; error: "invalid" | "unsupported" | "missing" | "failed" | "busy" | "too-large" };
+export type PreviewResult = { ok: true; value: PreviewSnapshot; officeSaved?:string; markupPath?: string; markupImage?: string; capture?: PreviewCapture; versions?: PreviewVersion[]; comparison?: PreviewVersionComparison; screenshot?: { width: number; height: number; destination: "clipboard" | "file"; canceled?: boolean }; discovery?: { files: PreviewFileCandidate[]; unresolved: boolean } } | { ok: false; error: "invalid" | "unsupported" | "missing" | "failed" | "busy" | "too-large" | "office-busy" | "office-blocked" | "office-unavailable" | "office-failed" };
 export interface PreviewApi {
   request: (request: PreviewRequest) => Promise<PreviewResult>;
   onChanged: (listener: (snapshot: PreviewSnapshot) => void) => () => void;

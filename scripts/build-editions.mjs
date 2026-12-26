@@ -50,7 +50,7 @@ for (const edition of languages) {
     extraMetadata: { cockpitLanguage: edition },
     files: [
       { from: relative(root, editionRoot), to: "dist", filter: ["**/*", "!**/*.map", "!**/*.tsbuildinfo"] },
-      "node_modules/**/*", "package.json",
+      ...manifest.build.files.filter((pattern) => !/^!?dist\//u.test(pattern)),
     ],
     extraResources: [
       ...manifest.build.extraResources,

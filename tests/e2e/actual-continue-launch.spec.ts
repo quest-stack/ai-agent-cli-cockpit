@@ -54,7 +54,7 @@ test("actual claude -c and Codex resume --last continue their own latest convers
       await launcher.getByRole("combobox", { name: "プロジェクト" }).fill(cwd);
       await launcher.getByTestId(`cli-option-${item.cli}`).check(); await launcher.getByTestId("launch-mode-continue").check();
       await launcher.getByLabel("セッション名", { exact: true }).fill(item.cli);
-      await launcher.getByRole("button", { name: /Start Session/u }).click();
+      await launcher.locator(".start-button").click();
       await expect.poll(async () => (await saved()).sessions.find(session => session.title === item.cli)?.id).toBeTruthy();
       const current = await saved(); item.id = current.sessions.find(session => session.title === item.cli)!.id;
       const tab = current.tabs.find(tab => tab.root.type === "pane" && tab.root.sessionId === item.id)!;

@@ -17,6 +17,7 @@ export type SessionStatus = (typeof SESSION_STATUSES)[number];
 export const CLI_COMMANDS = ["claude", "codex", "powershell", "shell"] as const;
 
 export type CliCommand = (typeof CLI_COMMANDS)[number];
+export type GoogleCommand = "agy" | "gemini";
 
 export const DEFAULT_SIDEBAR_WIDTH = 240;
 export const MIN_SIDEBAR_WIDTH = 200;
@@ -49,6 +50,7 @@ export interface TabState {
 }
 
 export interface PersistedSession {
+  identity?: import("./worksets").Identity;
   command: string;
   conversation?: ProviderConversation | null;
   cwd: string;
@@ -66,6 +68,8 @@ export interface SessionState extends PersistedSession {
 }
 
 export interface RecentSession {
+  sessionId?: string;
+  conversation?: ProviderConversation | null;
   command: string;
   cwd: string;
   lastUsedAt: number;
@@ -85,6 +89,13 @@ export interface SavedPreset {
 }
 
 export interface AppSettings {
+  modernUI?: boolean;
+  notifyIdle?: boolean;
+  groupSidebar?: boolean;
+  compactSidebar?: boolean;
+  shortHistory?: boolean;
+  terminalFontSize?: number;
+  showGoogle?: boolean;
   /** 旧版の保存形式との互換用。起動中のセッションは値によらず終了前に確認する。 */
   alwaysConfirmClose: boolean;
   /** Ctrl+Cで選択範囲をコピー。未選択時もCLIへ中断を送らない。 */
@@ -155,6 +166,8 @@ export interface ProjectCandidate {
 }
 
 export interface BootstrapPayload {
+  recovered?: boolean;
+  interrupted?: boolean;
   projects: ProjectCandidate[];
   workspace: PersistedWorkspace;
 }
@@ -198,6 +211,7 @@ export interface SpawnSessionResult {
 }
 
 export interface PtyDataEvent {
+  reportedEdits?:string[];
   /** この出力の前にCLIの起動コマンドを送信済みか。 */
   bootstrapWritten?: boolean;
   data: string;
@@ -229,6 +243,7 @@ export interface PtyWriteRequest {
 }
 
 export interface CockpitApi {
+  inspectDesk?: (kind:"processes"|"changes"|"diff"|"cli", id:string) => Promise<import("./desk").DeskReport>;
   readonly preview?: import("./preview").PreviewApi;
   readonly platform: string;
   diagnosticLog: (message: string) => void;
@@ -242,7 +257,8 @@ export interface CockpitApi {
    * 置く」以外の入口を持たないため、場所が分からないと誰も使えない。
    */
   getRemoteLaunchInbox: () => Promise<string>;
-  killSession: (sessionId: string) => Promise<void>;
+  killSession: (sessionId: string, idleConversationId?:string) => Promise<void>;
+  onNotificationSelect?: (listener: (sessionId: string) => void) => () => void;
   onGpuRecovered: (listener: () => void) => () => void;
   onPtyData: (listener: (event: PtyDataEvent) => void) => () => void;
   onPtyStatus: (listener: (event: PtyStatusEvent) => void) => () => void;
@@ -259,7 +275,7 @@ export interface CockpitApi {
   rescanProjects: () => Promise<ProjectCandidate[]>;
   resizeSession: (request: PtyResizeRequest) => void;
   saveWorkspace: (workspace: PersistedWorkspace) => Promise<void>;
-  showWaitingNotification: (sessionId: string, title: string) => Promise<void>;
+  showWaitingNotification: (sessionId: string, title: string, idle?: boolean) => Promise<void>;
   spawnSession: (request: SpawnSessionRequest) => Promise<SpawnSessionResult>;
   writeClipboardText: (text: string) => Promise<void>;
   writeSession: (request: PtyWriteRequest) => void;

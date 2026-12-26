@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -158,4 +158,42 @@ test("extended-key mode detection handles sequences split across pty chunks", ()
       sequence: "\x1b[>5u",
     },
   ]);
+});
+
+test("rotation counts UTF-8 bytes, keeps the previous generation and protects legacy data", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cockpit-rotation-"));
+  try {
+    const logger = new DiagnosticLogger(dir, { maxBytes: 160 });
+    const legacy = "旧".repeat(100);
+    await writeFile(logger.filePath, legacy);
+    for (const label of ["甲", "乙", "丙"]) logger.log("test", label.repeat(32));
+    await logger.flush();
+    const files = await readdir(dir);
+    assert.equal(files.length, 3);
+    assert.equal(await readFile(join(dir, files.find(f => f.startsWith("diagnostic.log.legacy-"))!), "utf8"), legacy);
+    for (const [suffix, label] of [["", "丙"], [".1", "乙"]]) {
+      const data = await readFile(logger.filePath + suffix);
+      assert.ok(data.length <= 160);
+      assert.ok(data.toString().endsWith(label.repeat(32) + "\n"));
+    }
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+test("log overload is bounded, counted and recovers for the next write", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cockpit-overload-"));
+  try {
+    const logger = new DiagnosticLogger(dir);
+    for (let i = 0; i < 2000; i++) logger.log("burst", "x".repeat(1024));
+    await logger.flush();
+    logger.log("test", "recovered");
+    await logger.flush();
+    const data = await readFile(logger.filePath, "utf8");
+    assert.ok(data.length < 1024 * 1024 + 256);
+    assert.match(data, /\[diagnostic.dropped\] \d+/u);
+    assert.match(data, /recovered\n$/u);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
 });

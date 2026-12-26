@@ -1,0 +1,73 @@
+.settings-dialog {
+  width: min(650px, calc(100vw - 28px));
+  height: min(490px, calc(100vh - 36px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  margin: auto;
+  color: var(--fg);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px #0009;
+  overflow: hidden;
+  font-size: 14px;
+}
+.settings-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0,1fr) auto; }
+.settings-dialog::backdrop { background: #03060ab3; }
+.settings-dialog header, .settings-dialog footer {
+  display: flex;
+  align-items: center;
+  padding: 16px 22px;
+  gap: 12px;
+}
+.settings-dialog h2 { font-size: 18px; margin: 0; }
+.settings-dialog header span, .settings-dialog footer span { font-size: 12px; color: var(--fg-dim); }
+.settings-dialog button { background: transparent; color: var(--fg); border: 0; padding: 7px; border-radius: 6px; cursor: pointer; }
+.settings-dialog header button { margin-left: auto; display: flex; }
+.settings-dialog button:hover { background: var(--bg-2); }
+.settings-dialog [role=tablist] {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0 18px 12px;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.settings-dialog [role=tab] { flex: 1 0 auto; font-size: 13px; padding: 9px 10px; }
+.settings-dialog [role=tab][aria-selected=true] { background: #20374c; color: #c2e2ff; font-weight: 600; }
+.settings-dialog [role=tabpanel] { overflow: auto; padding: 22px 26px; scrollbar-gutter: stable; }
+.settings-dialog .ui-mode { max-width: 340px; margin-bottom: 12px; }
+.settings-dialog .ui-mode button { font-size: 14px; padding: 8px; }
+.settings-dialog p { margin: 6px 0 0; line-height: 1.7; font-size: 13px; color: #b2becd; }
+.settings-dialog h3 { font-size: 13px; color: #adceeb; padding-top: 18px; border-top: 1px solid var(--border); margin: 20px 0 14px; }
+.setting-option + .setting-option { margin-top: 18px; }
+.setting-option label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; line-height: 1.5; }
+.setting-option input { width: 16px; height: 16px; margin: 3px 0 0; accent-color: var(--accent); flex: none; }
+.setting-option label:has(:disabled) { color: var(--fg-dim); cursor: default; }
+.setting-option p { margin-left: 26px; }
+.settings-dialog #hint-shortHistory { color: #f3cc91; }
+.settings-dialog .settings-inbox { margin-left: 26px; }
+.settings-dialog .settings-inbox code { font-size: 12px; user-select: text; }
+.settings-dialog .settings-inbox span { font-size: 12px; margin-left: 8px; }
+.settings-dialog footer { border-top: 1px solid var(--border); gap: 6px; padding: 12px 16px; flex-wrap: wrap; }
+.settings-dialog footer button { color: #b2d9ff; font-size: 13px; }
+.settings-dialog footer span { margin-left: auto; }
+@media (max-width: 540px) {
+  .settings-dialog { height: min(600px, calc(100vh - 24px)); }
+  .settings-dialog [role=tabpanel] { padding: 16px; }
+  .settings-dialog [role=tablist] { padding: 0 10px 10px; }
+  .settings-dialog [role=tab] { flex-basis: 28%; }
+  .settings-dialog footer span { margin-left: 7px; }
+}
+
+.default-font { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+.default-font > div:first-child { display:flex; gap: 6px; align-items:center; flex-wrap:wrap; }
+.default-font strong { margin-right:auto; font-size:13px; }
+.default-font output { min-width: 4ch; text-align:center; font-variant-numeric: tabular-nums; }
+.default-font button { background: var(--bg-2); color:#c7e1ff; font-size:13px; padding: 6px 10px; }
+.default-font button:disabled { opacity:.5; cursor:default; }
+.font-sample { background:#090d11; margin-top:8px; padding:0 12px; line-height:42px; font-family:Consolas,monospace; }
+.settings-dialog:has(.default-font) h3 { margin:12px 0 8px; padding-top:10px; }
+.settings-dialog:has(.default-font) .setting-option + .setting-option { margin-top:8px; }
+.settings-dialog[open] { height: min(560px, calc(100vh - 28px)); }
+@media (max-width:540px) { .default-font strong { flex-basis:100%; } }
