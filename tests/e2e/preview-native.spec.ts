@@ -1758,6 +1758,8 @@ test("comparison correctness: PNG highlights only a known 32px patch and keeps b
   const id = await cockpit.add(file), tabId = (await cockpit.snapshot()).tabId;
   await expect.poll(async () => { try { return await cockpit.guest(id, "document.querySelector('img')?.naturalWidth"); } catch { return 0; } }).toBe(320);
   await expect(cockpit.page.getByRole("button", { name: "基準を保存", exact: true })).toBeEnabled();
+  // naturalWidth is known before the fit-to-window pass paints the image.
+  await expect.poll(()=>cockpit.guest(id,"document.querySelector('img').getBoundingClientRect().width")).toBe(320);
   const box = await cockpit.guest(id, "(()=>{const r=document.querySelector('img').getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,viewport:innerWidth}})()") as { x: number; y: number; width: number; height: number; viewport: number };
   const reference = await cockpit.page.evaluate(({ tabId, targetId }) => window.cockpit!.preview!.request({ action: "capture", tabId, targetId }), { tabId, targetId: id });
   if (!reference.ok || !reference.capture) throw new Error("Missing original PNG capture");
@@ -2663,6 +2665,11 @@ test("focus mode gives the PDF more height without losing the conversation or cu
     {sessionId:id,data:"資料を開きました。2ページ目を確認してください。\r\n"}),sessionId);
   const doc=join(directory,"report.pdf");
   await writeFile(doc,pdfFixture("FirstPage","NeedleOnSecondPage"));
+  // Compare both modes from the same split layout at the actual window size.
+  if (await page.locator(".preview-workspace.is-narrow").isVisible()) {
+    await button("サイドバーを折りたたむ").click();
+    await expect(page.locator(".preview-workspace.is-narrow")).toHaveCount(0);
+  }
   await cockpit.add(doc);
   const current=()=>app.evaluate(async({webContents,BrowserWindow})=>{
     const contents=webContents.getAllWebContents().find(wc=>wc.getURL().includes(".pdf"));
@@ -2690,6 +2697,8 @@ test("focus mode gives the PDF more height without losing the conversation or cu
   }
   await expect(page.locator(".preview-cli")).toBeVisible();
   await expect.poll(async()=>(await current()).height).toBeGreaterThan(original+180);
+  const focusedHeight=Math.floor((await surface.boundingBox())!.height);
+  await expect.poll(async()=>(await current()).height).toBe(focusedHeight);
   const reading=await current();
   expect(reading).toMatchObject({page:2,id:before.id});
   await expect(terminal).toBeVisible();
@@ -2703,12 +2712,6 @@ test("focus mode gives the PDF more height without losing the conversation or cu
   await focus.click();
   await expect(page.locator(".tab-bar")).toBeVisible();
   await expect.poll(current).toEqual(before);
-  // Search at the native window size. Emulating a wider viewport clips the
-  // separate PDF WebContentsView on small Mac displays.
-  if (await page.locator(".preview-workspace.is-narrow").isVisible()) {
-    await button("サイドバーを折りたたむ").click();
-    await expect(page.locator(".preview-workspace.is-narrow")).toHaveCount(0);
-  }
   await button("プレビューを拡大").click();
   await expect(page.locator(".preview-cli")).toBeHidden();
   await expect(page.locator(".tab-bar")).toBeHidden();
