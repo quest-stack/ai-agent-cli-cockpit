@@ -46,7 +46,10 @@ const test = base.extend<{ cockpit: NativeFixture }>({ cockpit: async ({}, provi
   const app = await electron.launch({
     args: packagedExecutable ? ["--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-features=CalculateNativeWinOcclusion", "-r", entry] : [entry],
     ...(packagedExecutable ? { executablePath: packagedExecutable } : {}),
-    env: { ...process.env, COCKPIT_USER_DATA: directory },
+    env: { ...process.env, COCKPIT_USER_DATA: directory,
+      // The hosted Windows checkout and real user profile are on different drives.
+      ...(testInfo.title.endsWith(": claude-image-home") ? {USERPROFILE: dirname(directory), HOME: dirname(directory)} : {}),
+    },
   });
   try {
     const page = await app.firstWindow();
@@ -803,7 +806,7 @@ for (const format of ["markdown", "rendered", "osc-wrapped", "dismissed", "claud
   await cockpit.page.getByRole("button", { name: "プレビュー対象を追加", exact: true }).click();
   const escape = String.fromCharCode(27), bell = String.fromCharCode(7);
   const output = format === "markdown" ? `[目視した表示画像](${relative})\r\n`
-    : format === "claude-image" || format === "claude-image-home" ? `› [image] ${format === "claude-image-home" ? `~/${relativePath(homedir(), file).replaceAll("\\", "/")}` : relative} (258.1KB)\r\n`
+    : format === "claude-image" || format === "claude-image-home" ? `› [image] ${format === "claude-image-home" ? `~/${relativePath(dirname(cockpit.directory), file).replaceAll("\\", "/")}` : relative} (258.1KB)\r\n`
     : format === "osc-wrapped" ? `${escape}]8;;file:///${file.replaceAll("\\", "/").replace(/^\//u, "")}${bell}目視した表示画像\r\n (${relative})${escape}]8;;${bell}\r\n`
     : "  目視した表示画像 (proof/reported-file-\r\n  preview.png)\r\n";
   if (format === "dismissed") {
@@ -2641,7 +2644,6 @@ test("font defaults from release notes persist and respect individual terminals"
 test("focus mode gives the PDF more height without losing the conversation or current page",async({cockpit},info)=>{
   test.setTimeout(85000);
   const {page,app,directory}=cockpit;
-  await ensureSplitViewport(page);
   const button=(name:string)=>page.getByRole("button",{name,exact:true});
   await button("設定").click();
   await page.getByTestId("ui-modern").click();
@@ -2701,6 +2703,12 @@ test("focus mode gives the PDF more height without losing the conversation or cu
   await focus.click();
   await expect(page.locator(".tab-bar")).toBeVisible();
   await expect.poll(current).toEqual(before);
+  // Search at the native window size. Emulating a wider viewport clips the
+  // separate PDF WebContentsView on small Mac displays.
+  if (await page.locator(".preview-workspace.is-narrow").isVisible()) {
+    await button("サイドバーを折りたたむ").click();
+    await expect(page.locator(".preview-workspace.is-narrow")).toHaveCount(0);
+  }
   await button("プレビューを拡大").click();
   await expect(page.locator(".preview-cli")).toBeHidden();
   await expect(page.locator(".tab-bar")).toBeHidden();

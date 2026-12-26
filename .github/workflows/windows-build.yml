@@ -18,7 +18,8 @@ jobs:
   build:
     name: Windows ${{ matrix.architecture }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    # Both the source suite and packaged Electron suite run serially.
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:

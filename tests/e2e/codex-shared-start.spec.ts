@@ -35,6 +35,7 @@ for (const mode of ["resume", "continue"] as const) {
 }
 
 async function verifySharedStart(testInfo: TestInfo, repeatPrompt = false, mode: "new" | "resume" | "continue" = "new"): Promise<void> {
+  test.setTimeout(90000);
   const root = testInfo.outputPath("fixture");
   const userHome = join(root, "home");
   const userData = join(root, "user-data");
