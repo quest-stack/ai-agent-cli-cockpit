@@ -24,7 +24,9 @@ test("a shorter path never captures the suffix of a longer path on the same row"
 });
 
 test("Claude image lookup uses only validated attachment records for the selected conversation",async()=>{
-  const root=await mkdtemp(join(tmpdir(),"attachment-"));
+  // CI temp paths can use Windows short names or macOS /var aliases.
+  // The transcript reader intentionally rejects redirected history files.
+  const root=await realpath(await mkdtemp(join(tmpdir(),"attachment-")));
   const id="11111111-1111-4111-8111-111111111111";
   const project=join(root,root.replace(/[^a-z0-9]/giu,"-"));
   await mkdir(project,{recursive:true});
