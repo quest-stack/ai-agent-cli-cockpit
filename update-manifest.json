@@ -2,17 +2,17 @@
   "downloadPage": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/latest",
   "editions": {
     "en": {
-      "notes": "Closing a split pane ends its session. On Windows, closing a pane or tab also ends its local child processes after the shell exits. The release includes Japanese macOS trial packages.",
+      "notes": "Double-click files in chat, draft instructions in the task list and adjust text size or layout in Settings. Preview annotations are in alpha.",
       "urls": {
-        "arm64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.2.17/CLI-Cockpit-0.2.17-en-win-arm64.exe",
-        "x64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.2.17/CLI-Cockpit-0.2.17-en-win-x64.exe"
+        "arm64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.3.0/CLI-Cockpit-0.3.0-en-win-arm64.exe",
+        "x64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.3.0/CLI-Cockpit-0.3.0-en-win-x64.exe"
       }
     }
   },
-  "notes": "分割ペインを閉じるとセッションも終了します。Windowsでは、シェルが先に終了した場合も、閉じたペインやタブから起動したローカルの処理を終了します。Mac試用版も同時に公開しています。",
+  "notes": "会話から資料をダブルクリックで開き、作業一覧で次の指示を下書きできます。設定から文字サイズや新旧の画面を選べます。赤入れはα版です。",
   "urls": {
-    "arm64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.2.17/CLI-Cockpit-0.2.17-win-arm64.exe",
-    "x64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.2.17/CLI-Cockpit-0.2.17-win-x64.exe"
+    "arm64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.3.0/CLI-Cockpit-0.3.0-win-arm64.exe",
+    "x64": "https://github.com/quest-stack/ai-agent-cli-cockpit/releases/download/v0.3.0/CLI-Cockpit-0.3.0-win-x64.exe"
   },
-  "version": "0.2.17"
+  "version": "0.3.0"
 }
