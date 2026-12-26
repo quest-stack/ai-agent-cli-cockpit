@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
-import { access, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, dirname, join, relative as relativePath, resolve } from "node:path";
 import { homedir } from "node:os";
-import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { _electron as electron, expect, test as base } from "@playwright/test";
@@ -1619,9 +1617,8 @@ test("a real shell generates PDF and PNG files and opens them from Japanese comp
 
 test("MP4 plays in Electron, pauses when closed, keeps position and applies updates paused", async ({ cockpit }) => {
   const file = join(cockpit.directory, "movie.mp4");
-  try {
-    await promisify(execFile)("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=green:s=320x180:r=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "-y", file], { windowsHide: true });
-  } catch { test.skip(true, "Local ffmpeg is required to generate the codec fixture."); }
+  // Synthetic 6 s green H.264 video with 440 Hz AAC audio. Same codecs on every runner.
+  await copyFile(resolve("tests/e2e/green-tone.mp4"), file);
   const id = await cockpit.add(file);
   await expect.poll(async () => { try { return await cockpit.guest(id, "document.querySelector('video')?.readyState"); } catch { return 0; } }).toBeGreaterThanOrEqual(2);
   await cockpit.guest(id, "document.querySelector('video').muted=true;document.querySelector('video').play()");
@@ -2335,7 +2332,7 @@ test("Codex article and video links open from both hard-wrapped rows", async ({c
   const folder=join(directory,"products","cli-cockpit","07_作業記録","20261221-作業一覧ツアーとDEMO1");
   await mkdir(folder,{recursive:true});
   await writeFile(join(folder,"DEMO1-preview.html"),"<h1>Article</h1>");
-  await promisify(execFile)("ffmpeg",["-loglevel","error","-f","lavfi","-i","color=c=green:s=320x180:r=24","-t","1","-c:v","libx264","-pix_fmt","yuv420p",join(folder,"input-destination.mp4")],{windowsHide:true});
+  await copyFile(resolve("tests/e2e/green-tone.mp4"),join(folder,"input-destination.mp4"));
   const launcher=page.getByTestId("launcher");
   await launcher.getByRole("combobox",{name:"プロジェクト"}).fill(directory);
   await page.keyboard.press("Escape");
