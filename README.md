@@ -9,6 +9,14 @@ Claude Code CLI と Codex CLI のセッションを、1つのウィンドウの�
 [最新版をダウンロード](https://github.com/quest-stack/ai-agent-cli-cockpit/releases/latest) ·
 [Windowsの導入](#windows版) · [Macの導入](#mac試用版) · [変更履歴](CHANGELOG.md)
 
+### 0.3.0で見積書の修正を頼む
+
+AIの返答にある「見積書.pdf」をダブルクリックすると、会話の隣に資料が開きます。赤入れ（α版）で直したい行を囲み、入力先の作業名と下書きを確認して送信します。修正後は保存した画面と見比べられます。
+
+対応するWindows版Officeが入っていれば、Excelの数式、Wordの本文と表、PowerPointのスライドを確認できます。手直しした内容は別のコピーに保存します。PDFへの変換は印刷表示を使うときだけです。Mac試用版はOfficeプレビューに対応していません。
+
+[動画5本と図解で操作を見る](https://llc-quest.com/blog/cli-cockpit-030-document-review) · [画像比較とOfficeの実装を読む](https://llc-quest.com/blog/cli-cockpit-030-document-review#user-content-030の実装を読む) · [0.3.0の変更点](https://github.com/quest-stack/ai-agent-cli-cockpit/releases/tag/v0.3.0)
+
 複数の AI CLI を同時に走らせていると、ターミナルの窓が案件の数だけ増えます。
 どれがどの案件か分からなくなり、承認待ちで止まっているセッションを見落とし、
 窓を探すだけで時間が溶けます。それを1つの画面にまとめます。

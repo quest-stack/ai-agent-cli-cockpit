@@ -8,6 +8,14 @@ A desktop app that brings your Claude Code and Codex CLI sessions into one windo
 [Download the latest release](https://github.com/quest-stack/ai-agent-cli-cockpit/releases/latest) ·
 [Windows installation](#windows-editions) · [Mac installation](#mac-trial-japanese-only) · [Changelog](CHANGELOG.en.md)
 
+### Try the document review workflow in 0.3.0
+
+Double-click a file name in a reply to open it beside the conversation. Mark the area you want changed (alpha), check the destination session and send the request yourself. Compare the revised document with the saved view.
+
+On Windows, installed desktop Office apps let you inspect Excel formulas, read Word text and tables, and view PowerPoint slides. Save supported edits as a new copy. PDF print view is optional. The Mac trial does not include Office preview.
+
+[Watch five demos and read the implementation notes (Japanese)](https://llc-quest.com/blog/cli-cockpit-030-document-review) · [Release notes](https://github.com/quest-stack/ai-agent-cli-cockpit/releases/tag/v0.3.0)
+
 Keep work on different projects separate, see which sessions need attention, and switch between them without hunting through terminal windows. Cockpit manages the workspace; you control the CLIs and their approvals.
 
 ## What you can do
