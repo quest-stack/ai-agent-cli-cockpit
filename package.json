@@ -49,15 +49,20 @@
     "@types/node": "22.19.8",
     "@types/react": "19.2.3",
     "@types/react-dom": "19.2.3",
-    "@typescript-eslint/eslint-plugin": "8.59.2",
-    "@typescript-eslint/parser": "8.59.2",
+    "@typescript-eslint/eslint-plugin": "8.79.0",
+    "@typescript-eslint/parser": "8.79.0",
     "@vitejs/plugin-react": "6.0.1",
     "electron": "42.11.18",
-    "electron-builder": "26.11.1",
+    "electron-builder": "26.18.1",
     "eslint": "9.39.3",
     "eslint-plugin-react-hooks": "7.0.1",
     "typescript": "5.9.3",
-    "vite": "8.0.16"
+    "vite": "8.1.7"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    }
   },
   "build": {
     "appId": "jp.quest.cli-cockpit",
